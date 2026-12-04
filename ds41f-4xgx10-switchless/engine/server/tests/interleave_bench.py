@@ -20,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 
+CODE_TEXT = ''
+
 
 def gap_summary(values):
     values = sorted(values)
@@ -55,10 +57,14 @@ def request(args, url, payload=None):
     return urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=args.timeout_s)
 
 
-def stream(args, size, seed, length, deadline):
-    payload = dict(model=args.model, seed=seed, temperature=0.7, max_tokens=length,
-                   messages=[{'role': 'user', 'content': prompt_for(size, seed)}],
-                   stream=True, stream_options={'include_usage': True}, logprobs=True)
+def stream(args, size, seed, length, deadline, content=None):
+    payload = dict(model=args.model, temperature=args.temperature, max_tokens=length,
+                   messages=[{'role': 'user', 'content': content or prompt_for(size, seed)}],
+                   stream=True, stream_options={'include_usage': True})
+    # --agent-like: no seed and no logprobs, as opencode sends (a seed changes the engine's sampling path; logprobs keep
+    # the full head); token times then come from content deltas (one per delta), tok/s from /metrics
+    if not args.agent_like:
+        payload.update(seed=seed, logprobs=True)
     record = dict(target_prompt_tokens=size, times=[], first=None, usage=None, error=None)
     record['submit'] = time.monotonic()
     try:
@@ -81,6 +87,8 @@ def stream(args, size, seed, length, deadline):
                 for choice in event.get('choices', []):
                     delta = choice.get('delta') or {}
                     count = len((choice.get('logprobs') or {}).get('content') or [])
+                    if args.agent_like and (delta.get('content') or delta.get('reasoning_content')):
+                        count = 1
                     if (count or delta.get('content') or delta.get('reasoning_content')) and record['first'] is None:
                         record['first'] = now
                     record['times'].extend([now] * count)
@@ -123,11 +131,21 @@ def metrics(args, origin, deadline, samples):
         tick = origin + math.floor(time.monotonic() - origin) + 1
 
 
+def code_prompt(args, index):
+    # --stream-text: a slice of about --stream-chars characters of a code/text file per stream (a different offset each),
+    # with a coding instruction, so the decoding streams look like agent turns: long context, code output
+    text = CODE_TEXT
+    start = (index * 7919 * 13) % max(1, len(text) - args.stream_chars)
+    return ('Rewrite the following source code in full, keeping its behaviour, with a docstring and a comment on every '
+            'function, then list three possible bugs.\n\n' + text[start:start + args.stream_chars])
+
+
 def background(args, index, deadline):
     records = []
     while time.monotonic() < deadline:
         seed = 10_000 + 10_000 * index + len(records)
-        rec = stream(args, 128, seed, args.decode_tokens, deadline)
+        rec = stream(args, 128, seed, args.decode_tokens, deadline,
+                     content=code_prompt(args, index + len(records)) if args.stream_text else None)
         records.append(rec)
         if rec['error'] or not rec['times']:
             break
@@ -146,7 +164,14 @@ def main():
     parser.add_argument('--duration-s', type=float, default=60)
     parser.add_argument('--decode-tokens', type=int, default=4096)
     parser.add_argument('--timeout-s', type=float, default=20)
+    parser.add_argument('--temperature', type=float, default=0.7)
+    parser.add_argument('--stream-text', help="file whose slices are the decoding streams' prompts (code-like load)")
+    parser.add_argument('--stream-chars', type=int, default=60000, help='characters of --stream-text per stream')
+    parser.add_argument('--no-arrivals', action='store_true', help='decoding streams only (decode-efficiency screens)')
+    parser.add_argument('--agent-like', action='store_true', help='no seed and no logprobs in requests, as agents send')
     args = parser.parse_args()
+    global CODE_TEXT
+    CODE_TEXT = open(args.stream_text, encoding='utf-8', errors='ignore').read() if args.stream_text else ''
     if not args.model or min(args.streams, args.period_s, args.duration_s, args.decode_tokens,
                              args.timeout_s, *args.prompt_sizes) <= 0:
         parser.error('specify a model and positive workload parameters')
@@ -159,7 +184,7 @@ def main():
     sampler = threading.Thread(target=metrics, args=(args, origin, deadline, samples))
     sampler.start()
     arrivals = []
-    count = math.ceil(args.duration_s / args.period_s) - 1
+    count = 0 if args.no_arrivals else math.ceil(args.duration_s / args.period_s) - 1
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.streams + max(1, count)) as pool:
         peers = [pool.submit(background, args, index, deadline) for index in range(args.streams)]
         for index in range(count):
@@ -178,6 +203,7 @@ def main():
                   ttft_s=gap_summary([r['first'] - r['submit'] for r in added if r['first']]),
                   arrivals=[], streams=[])
     output['aggregate_tok_s'] = gap_summary([s['tok_s'] for s in samples if s['tok_s'] is not None])
+    output['stream_prompt_tokens'] = sorted(r['usage']['prompt_tokens'] for records in decoders for r in records if r['usage'])
     for r in added:
         output['arrivals'].append(dict(target_prompt_tokens=r['target_prompt_tokens'], usage=r['usage'],
                                        ttft_s=r['first'] - r['submit'] if r['first'] else None, error=r['error']))
