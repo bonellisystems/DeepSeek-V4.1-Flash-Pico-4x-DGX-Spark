@@ -1234,6 +1234,7 @@ pub enum ToolPrefill {
 pub enum Delta {
     Reasoning(String),
     Content(String),
+    MalformedToolCall,
     /// A complete tool call: (index, name, arguments JSON).
     ToolCall(usize, String, String),
 }
@@ -1249,7 +1250,7 @@ enum Phase {
     AfterParam,
     /// After the block: only EOS may follow.
     AfterCalls,
-    /// Malformed tool calls: everything else is plain content.
+    /// Tool parsing is disabled: emit plain content.
     Raw,
     Done,
 }
@@ -1360,11 +1361,11 @@ impl StreamParser {
             // Cut off right after a complete call (or the block marker): parse_tool_calls accepts that.
             Phase::ExpectCall if self.pos >= rest.len() => {}
             Phase::ExpectCall | Phase::Name | Phase::Param | Phase::AfterParam => {
-                // Cut off inside the block (max_tokens or a stop): show the unfinished call as text.
+                // Cut off inside the block (max_tokens or a stop): report the unfinished call.
                 let raw = self.unparsed(&rest);
                 let trimmed = raw.trim_start_matches(['>', '\n']);
                 if !raw.trim().is_empty() && !CALLS_END.starts_with(trimmed) && !CALLS_END_ALT.starts_with(trimmed) {
-                    out.push(Delta::Content(raw));
+                    out.push(Delta::MalformedToolCall);
                 }
             }
             _ => {}
@@ -1372,7 +1373,7 @@ impl StreamParser {
         self.phase = Phase::Done;
     }
 
-    /// The raw text of the block from the current invoke on, for the fallback.
+    /// The raw text of the block from the current invoke on, for detecting a partial block close.
     fn unparsed(&self, rest: &str) -> String {
         if self.calls == 0 {
             format!("{TC_START}{rest}")
@@ -1439,12 +1440,11 @@ impl StreamParser {
     }
 
     fn fail(&mut self, out: &mut Vec<Delta>) {
-        let raw = self.unparsed(&self.buf);
         self.buf.clear();
         self.pos = 0;
         self.scan = 0;
-        self.phase = Phase::Raw;
-        out.push(Delta::Content(raw));
+        self.phase = Phase::Done;
+        out.push(Delta::MalformedToolCall);
     }
 
     fn emit_call(&mut self, out: &mut Vec<Delta>) {
@@ -1754,6 +1754,7 @@ mod tests {
         let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
         for d in out {
             match d {
+                Delta::MalformedToolCall => panic!("unexpected malformed tool call"),
                 Delta::Reasoning(s) => r.push_str(&s),
                 Delta::Content(s) => c.push_str(&s),
                 Delta::ToolCall(_, n, a) => calls.push((n, a)),
@@ -1765,6 +1766,51 @@ mod tests {
         assert_eq!(calls[0].1, "{\"path\": \"a.txt\", \"n\": 3}");
         assert!(p.saw_eos);
     }
+
+    #[test]
+    fn stream_parser_preserves_plain_answer_when_tools_are_available() {
+        let mut parser = StreamParser::new(ThinkingMode::Thinking);
+        let mut out = Vec::new();
+        parser.push("Reasoning.</think>A plain answer.", &mut out);
+        parser.finish(&mut out);
+        assert_eq!(out, vec![
+            Delta::Reasoning("Reasoning.".into()),
+            Delta::Content("A plain answer.".into()),
+        ]);
+    }
+
+    #[test]
+    fn stream_parser_replays_malformed_dsml_close() {
+        let start = concat!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"shell\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">python3 -m unittest -v</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"workdir\" string=\"true\">/tmp/agent</｜DSML｜ parameter>\n",
+        );
+        for (tail, expected_calls) in [
+            ("</｜DSML｜>", 0),
+            ("</｜DSML｜滑>\n</｜DSML｜ calls>", 0),
+            ("</｜DSML｜ serve_placeholder>", 0),
+            ("", 0),
+            ("</｜DSML｜ invoke>\n</｜DSML｜ calls>", 1),
+        ] {
+            let text = format!("Reasoning.</think>{start}{tail}");
+            for split in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let mut parser = StreamParser::new(ThinkingMode::Thinking);
+                let mut out = Vec::new();
+                parser.push(&text[..split], &mut out);
+                parser.push(&text[split..], &mut out);
+                parser.finish(&mut out);
+                assert_eq!(parser.tool_calls_seen(), expected_calls, "split at {split}");
+                assert_eq!(
+                    out.iter().any(|d| matches!(d, Delta::MalformedToolCall)),
+                    expected_calls == 0,
+                    "split at {split}",
+                );
+                assert!(!out.iter().any(|d| matches!(d, Delta::Content(_))));
+            }
+        }
+    }
+
 
     #[test]
     fn stream_parser_resilient_dsml_and_prefill() {

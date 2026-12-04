@@ -1651,6 +1651,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     })
 }
 
+const MALFORMED_TOOL_CALL: &str = "The model generated a malformed tool call. Please retry.";
+
 async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
@@ -1724,6 +1726,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         lp_all.append(&mut out_lp);
         for d in out.drain(..) {
             match d {
+                Delta::MalformedToolCall => {
+                    return error(StatusCode::BAD_GATEWAY, "malformed_tool_call", MALFORMED_TOOL_CALL);
+                }
                 Delta::Reasoning(s) => reasoning.push_str(&s),
                 Delta::Content(s) => content.push_str(&s),
                 Delta::ToolCall(_, name, args) => {
@@ -1817,7 +1822,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut out_lp = Vec::new();
         let mut jfilter = JsonFenceFilter::new(p.json_mode);
         let mut emitted_calls = 0usize;
-        loop {
+        'generation: loop {
             let end = gen.next(&mut out, &mut out_lp).await;
             let mut step_lp = if p.logprobs && !out_lp.is_empty() {
                 Some(json!({"content": std::mem::take(&mut out_lp)}))
@@ -1827,6 +1832,13 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             };
             for d in out.drain(..) {
                 let delta = match d {
+                    Delta::MalformedToolCall => {
+                        let _ = send(json!({"error": {
+                            "message": MALFORMED_TOOL_CALL, "type": "malformed_tool_call",
+                            "param": null, "code": 502
+                        }})).await;
+                        break 'generation;
+                    }
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
                     Delta::Content(s) => {
                         let clean = jfilter.push(&s);
