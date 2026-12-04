@@ -22,13 +22,18 @@ GLOBS = [
     "~/.cache/huggingface/tensorfold-dsv41/*/*/*",
 ] + sys.argv[1:]
 
+_SUB = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
 DIRS = [
     "~/dsgb10",
     "~/.cache/huggingface",
+    os.path.join(_SUB, "engine", "build"),
+    os.path.join(_SUB, "frontend", "target"),
     "~/pico-v2/ds41f-4xgx10-switchless/engine/build",
     "~/pico-v2/ds41f-4xgx10-switchless/frontend/target",
     "~/pico-dgx-ds4/ds41f-4xgx10-switchless/engine/build",
 ]
+if os.environ.get("DATA_DIR"):
+    DIRS.insert(0, os.environ["DATA_DIR"])
 
 
 def mem_free_gb():

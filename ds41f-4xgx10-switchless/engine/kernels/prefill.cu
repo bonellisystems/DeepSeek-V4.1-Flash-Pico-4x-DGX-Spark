@@ -1189,7 +1189,7 @@ __global__ void __launch_bounds__(128, KU == 1 ? 4 : KU == 2 ? 3 : 2) k_moe_up_p
         af[mi][2] = *reinterpret_cast<const uint32_t*>(A + r0 * KCB + swz1);
         af[mi][3] = *reinterpret_cast<const uint32_t*>(A + r1 * KCB + swz1);
         const int ar = r0 + 8 * (lane & 1);
-        sfa[mi] = (uint32_t)S[ar * (KC / 32) + b0] | ((uint32_t)S[ar * (KC / 32) + b1] << 8);
+        sfa[mi] = *reinterpret_cast<const uint16_t*>(S + ar * (KC / 32) + b0);
       }
 #pragma unroll
       for (int mat = 0; mat < 2; ++mat) {
@@ -1229,6 +1229,7 @@ __global__ void __launch_bounds__(128, KU == 1 ? 4 : KU == 2 ? 3 : 2) k_moe_up_p
 
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
+    if (mi < mt)
 #pragma unroll
     for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -1911,7 +1912,7 @@ constexpr int kDownAtFp4Ldo = 128 + 8;
 constexpr int kDownAtFp4Smem = kTileRows * kDownAtFp4Ld + kTileRows * kKB2P + kTileRows * 4 + 32 * kDownAtFp4Ldo * 2;
 
 template <int D, bool H, bool CS, bool kBf16Strip>
-__global__ void __launch_bounds__(128) k_moe_down_g_at_fp4(MoePArgs a, void* __restrict__ y_strip_v, int strip_cols) {
+__global__ void __launch_bounds__(128, 3) k_moe_down_g_at_fp4(MoePArgs a, void* __restrict__ y_strip_v, int strip_cols) {
   constexpr int LDA = kDownAtFp4Ld, NS = kP2P;
   static_assert(NS % D == 0, "the ring holds whole steps of a column block");
   extern __shared__ __align__(16) uint8_t dsm[];
@@ -1996,7 +1997,7 @@ __global__ void __launch_bounds__(128) k_moe_down_g_at_fp4(MoePArgs a, void* __r
         af[mi][2] = *reinterpret_cast<const uint32_t*>(sA + r0 * LDA + 16 * b1 + 4 * t);
         af[mi][3] = *reinterpret_cast<const uint32_t*>(sA + r1 * LDA + 16 * b1 + 4 * t);
         const int ar = r0 + 8 * (lane & 1);
-        sfa[mi] = (uint32_t)sS[ar * kKB2P + b0] | ((uint32_t)sS[ar * kKB2P + b1] << 8);
+        sfa[mi] = *reinterpret_cast<const uint16_t*>(sS + ar * kKB2P + b0);
       }
 #pragma unroll
       for (int i = 0; i < 2; ++i) {

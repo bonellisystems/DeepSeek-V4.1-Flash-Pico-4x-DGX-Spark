@@ -460,6 +460,18 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
+  } else if (task < kJB && sh4) {
+    // PDL-overlapped L2 prefetch of MXFP4 shared-expert first steps before pdl_wait() (0 live regs)
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      const int ti = wi_n * NT + i, tile = 2 * task + (ti & 1);
+      const uint8_t* wp = (ti < 2 ? a.w.sh_w1_4 : a.w.sh_w3_4) + (size_t)tile * (kP1 * 512) + (lane & 3) * 128;
+      if (lane < 4) {
+#pragma unroll
+        for (int q = 0; q < 2 * KU; ++q)
+          if (p0 + q < p1) asm volatile("prefetch.global.L2 [%0];" ::"l"(wp + (size_t)(p0 + q) * 512));
+      }
+    }
   }
   pdl_wait();
   build_union(U, a, M);
@@ -790,6 +802,18 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
+  } else if (task < kJB && sh4) {
+    // PDL-overlapped L2 prefetch of MXFP4 shared-expert first steps before pdl_wait() (0 live regs)
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      const int ti = wi_n * NT + i, tile = 2 * task + (ti & 1);
+      const uint8_t* wp = (ti < 2 ? a.w.sh_w1_4 : a.w.sh_w3_4) + (size_t)tile * (kP1 * 512) + (lane & 3) * 128;
+      if (lane < 4) {
+#pragma unroll
+        for (int q = 0; q < 2 * KU; ++q)
+          if (p0 + q < p1) asm volatile("prefetch.global.L2 [%0];" ::"l"(wp + (size_t)(p0 + q) * 512));
+      }
+    }
   }
   pdl_wait();
   build_union(U, a, M);
