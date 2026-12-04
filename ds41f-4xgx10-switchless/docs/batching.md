@@ -32,7 +32,8 @@ any kernel was written. When it was written the engine ran one request at a time
     - A request's drafter windows miss the positions it decoded in a batch. When it goes on alone, its
       first drafts see stale windows: they are still verified, so only acceptance suffers, until the
       windows fill again.
-    - The 2,048-row prefill interleave.
+    - The 2,048-row prefill interleave: built 2026-12-04 as an opt-in variant, a few decode steps between
+      a prefill's chunks ([B2: the prefill interleave](#b2-the-prefill-interleave-2026-12-04)).
 - **B3** was estimated from measured step times and acceptance on 2026-10-12 ([B3 from
   measurements](#b3-from-measurements)): with 2–4 agent sessions decoding at once, 18–32 % more in all
   than the better of B1 and B2, and one session alone unchanged. The owner ran several agents at once
@@ -925,3 +926,73 @@ routing rotated, 39.5); 12 rows as three of 4, 53.1 (39.4 experts; rotated 62.6)
 
 **Everything else as before.** The final integration engine (ee748c1) gives every reference hash alone
 (tf, k = 1, the drafted variants, sampled, 16k CED, 28k CED: 8 of 8), as it did before the two fixes.
+
+## B2: the prefill interleave (2026-12-04)
+
+Prefill first stops every request decoding for all of a new request's prefill: CED chunks of 8192 rows (0.85 s each
+in the chunk benchmark); in the cold-arrival benchmark below, master's median first token of a 32K prompt was 2.22 s.
+In a 32-agent opencode window (2026-12-04, `SLOTS=32`, max-speed, with some other traffic), the time each of 494
+requests spent paused in all had p50 0.94 s, p90 13.9 s and p99 77.5 s.
+
+**What it does.** `DSGB10_PREFILL_INTERLEAVE=K` (default 0: as before). In `go()`, after every chunk of a request's
+first prefill but its last, `interleave()` takes the requests waiting in the turns whose sessions are live in their
+slots (from the front, at most `--slots`), runs them as `decode_one` / `decode_batch` would, asks for a pause through
+the control word once rank 0 has seen K steps (`SampleOut::seq`), so every rank stops at the same step as an arrival's
+pause does, and puts them back where they were in the turns. The pause can take another step to land: K = 1 and K = 4
+gave 2 and 5 steps in the runs below. Then the next chunk. No new command: every rank sees
+`Prefill, Batch|SpecBatch|Decode, Prefill, ...`; the next chunk's command takes the prefill's slot back (`use_slot`),
+and every command pins the prefilling session (`c.live`). A gap never takes a slot or starts a prefill: a request whose
+session lost its slot waits as before, and with `--slice` and such a request waiting there is no gap (it would wait
+longer). Inside a gap a new submit does not pause the run (it cannot start before this prefill ends); a cancel does,
+for its request; a cancelled prefill gets no further gap. No gap for a resume's prefill (it runs inside `run()`) or
+while a vision request's image rows are still to come. The packed batch prefill (`try_batch_start`) is unchanged.
+
+`DSGB10_PREFILL_INTERLEAVE_ROWS=R` (default 0: `--prefill-rows`): a text prefill's chunks target R rows while some
+request could decode in its gaps (R is at least 128, and a chunk takes a few rows more rather than leave a remainder
+of `--small-rows` or fewer). Every split gives the same logits on the prefill path ([engine.md, Prefill
+path](engine.md#prefill-path)); only the short last chunk that chunks of `--prefill-rows` make (≤ `--small-rows`,
+which may take the step path) keeps its place, and a chunk that only R made short keeps the prefill path. The Engram
+lookahead (`c.next`) follows the same rule. With the flag off the chunks, their paths and their lookahead are
+master's (checked against a model of the loop over all prompt and restart sizes).
+
+**Exactness** (socket tests, serve's defaults, `--slots 4`, a 300k-token file of this repository's text):
+serve_test, slice_test, batch_test and the new interleave_test (each stream and the new request against their runs
+alone, tokens and log-probabilities, with the gaps found in rank 0's log; a cancel of the prefilling request and of
+a decoder, a decoder finishing while the new request waits for its first token, a short last chunk) pass with the
+flag off, K = 1 and K = 1 with R = 4096, under `--no-spec`; and with drafts with `DSGB10_NORM_EXACT=1
+DSGB10_R16_EXACT=63`, flag off and K = 1. With drafts at the defaults slice_test, batch_test and interleave_test fail
+**on master c870ce4 too**, at the same first differences: a request's batch verify steps of 9-16 rows do not round as
+its steps of at most 6 rows alone do. The start.sh profiles are not exact batched against alone by design (relaxed
+acceptance), with or without the flag.
+
+**Measured** (2026-12-04, the production settings: max-speed, `SLOTS=32`, `MAX_CTX=262144`, CED 8192; 24 streams
+decoding and a new cold prompt every 10 s, 1K / 8K / 32K in turn, 300 s, interleave_bench.py; "gap" is a stream's gap
+between tokens that overlaps a new request's submit-to-first-token window: the median over the streams of each
+stream's p99 and max, and the largest of any stream; one run each, in this order):
+
+| engine | tok/s, 24 streams | gap p99 | gap max | largest gap | first token p50 / p95 | 32K first token p50 |
+|---|---|---|---|---|---|---|
+| master | 596 | 2.14 s | 2.42 s | 2.43 s | 0.82 / 2.26 s | 2.22 s |
+| flag off | 582 | 2.78 s | 2.88 s | 2.89 s | 0.83 / 2.83 s | 2.27 s |
+| K = 4 | 591 | 0.64 s | 1.11 s | 1.11 s | 1.38 / 4.55 s | 4.45 s |
+| K = 1 | 600 | 0.66 s | 0.96 s | 0.96 s | 1.08 / 3.28 s | 3.25 s |
+| K = 1, R = 4096 | 585 | 0.43 s | 0.77 s | 0.77 s | 1.39 / 4.54 s | 4.44 s |
+| flag off, again | 616 | 2.14 s | 2.31 s | 2.31 s | 0.81 / 2.27 s | 2.22 s |
+
+- A gap at K = 1 is 2 steps as rank 0 sees them, ~265 ms, ~100 tokens over the 24 streams; at K = 4, 5 steps, ~580 ms.
+- The largest gap of any stream falls from 2.3-2.9 s to 0.96 s (K = 1) or 0.77 s (R = 4096). The new request's first
+  token comes later: +1.0 s at 32K (K = 1), +2.2 s (R = 4096 or K = 4). K = 1 made 600 tok/s; the two flag-off runs
+  582 and 616 (only flag off was repeated): no change shows beyond that spread, as expected, since the GPUs were busy
+  during prefill either way.
+- K = 4 had a similar gap p99 to K = 1 and a larger largest gap and 32K first token. Not gapping before a short last
+  chunk (tried: ≤ 1024 positions left) made the largest gap longer (1.71 s): an 8K prompt then has no gap at all, and
+  the stall after its chunk grows by the tail.
+- The default stays 0. K = 1, and K = 1 with R = 4096, are the candidates for a paired run of real agent turns before
+  a serving setting is chosen.
+
+**Not done.** That paired agent run (in the 32-agent run, 33 of 190 turns added more than 8K tokens; most add a few
+hundred, one chunk, so no gap); repeats of each configuration; one stream alone against master. Phase 2 (decode rows in
+the prefill chunk's step, as vLLM's chunked prefill): not built. A CED chunk runs layers 0-19 only, so decode rows would
+share half the model at most, and an 8192-row chunk advances each decoder by one step where a gap gives it two; the
+estimate favours chunks near 2048 rows, which cost 13-25 % more per prefill token, and fused steps were not measured.
+Its kernels (attention per row slot, the MoE row layout, the step graph) touch every rank.
