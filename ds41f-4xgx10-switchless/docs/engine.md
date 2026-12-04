@@ -460,8 +460,9 @@ are more ([Scheduling](#scheduling-time-slicing-and-batching)).
 
 Prefill chunks are 8192 rows with CED (`--prefill-rows`; 4096 with `--exact`): 13 % less time per
 token than 4096, at 0.85 s per chunk. A new request's prefill runs whole while the requests decoding
-wait (prefill first). Were their decode steps to run between its chunks (not built), each of them would
-wait for a whole chunk, and 4096 rows (0.49 s) might then be the better trade.
+wait (prefill first). With `DSGB10_PREFILL_INTERLEAVE=K` those whose sessions hold their slots decode about K
+steps between its chunks, so they wait for one chunk at a time, and `DSGB10_PREFILL_INTERLEAVE_ROWS=4096` makes
+those chunks 4096 rows (0.49 s) ([batching.md, the prefill interleave](batching.md#b2-the-prefill-interleave-2026-12-04)).
 
 **A request.** Validate (prompt within `--max-ctx`, sampling parameters, ≤ 32 stop ids); find the
 session or its base; take a slot ([Scheduling](#scheduling-time-slicing-and-batching)), moving the

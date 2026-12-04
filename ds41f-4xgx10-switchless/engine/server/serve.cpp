@@ -425,6 +425,34 @@ bool end_early() {
   return v;
 }
 
+// DSGB10_PREFILL_INTERLEAVE=K (default 0: prefill first, as before). A new request's prefill no longer stops the
+// requests decoding for all of its chunks: after each chunk but its last, the paused requests whose sessions are live
+// in their slots decode about K steps (a gap), then wait again, in their order, at the front of the turns. The gap
+// is a pause and a resume like the one prefill first makes once: where the engine is exact (the configurations in
+// docs/batching.md, "B2: the prefill interleave") no tokens or log-probabilities change, only when they come. A
+// waiting submit does not end a gap (its prefill cannot start before this one's ends); a cancel does, for its request. Not
+// for a resume's prefill (it runs inside a run) nor while a vision request's image rows are still to come.
+// DSGB10_PREFILL_INTERLEAVE_ROWS=R (default 0: --prefill-rows): a text prefill's chunks target R rows while some
+// paused request could decode in its gaps, and --prefill-rows when none could. Its last chunk stays what it is
+// with --prefill-rows when that is a short one (<= --small-rows, which may take the step path); every other split
+// gives the same logits (docs/engine.md, "Prefill path").
+struct Interleave {
+  int steps = 0, rows = 0;
+};
+const Interleave& interleave_cfg() {
+  static const Interleave v = [] {
+    Interleave x;
+    if (const char* e = getenv("DSGB10_PREFILL_INTERLEAVE")) x.steps = std::max(0, atoi(e));
+    if (const char* e = getenv("DSGB10_PREFILL_INTERLEAVE_ROWS")) x.rows = std::max(0, atoi(e));
+    if (x.rows > 0) x.rows = std::max(x.rows, 128);  // a CED chunk that samples ends at >= 128 (kReplay)
+    if (x.steps)
+      std::printf("serve: DSGB10_PREFILL_INTERLEAVE=%d: the requests decoding go on for %d steps between a prefill's "
+                  "chunks; DSGB10_PREFILL_INTERLEAVE_ROWS=%d (0: --prefill-rows)\n", x.steps, x.steps, x.rows);
+    return x;
+  }();
+  return v;
+}
+
 // Wave 4A: DSGB10_BATCH_PREFILL=MAX_TOK[,MIN_N] (e.g. 512,9 or 512,6):
 // Batch >= MIN_N simultaneous short cold prompts (<= MAX_TOK) through kCmdBatchTf in parallel wide steps.
 std::pair<int, int> batch_prefill_cfg() {
@@ -512,6 +540,7 @@ struct Flight {
   double t_start = 0, t_first = 0, t_paused = 0;
   double paused_s = 0, resume_s = 0, dec_s = 0;  // waiting in turn, resuming (to each first token), decoding
   int slices = 0, decoded = 0, batched = 0;  // runs; tokens decoded, of them in batches
+  int gaps = 0, gap_tok = 0;  // DSGB10_PREFILL_INTERLEAVE: its runs in another's prefill gaps, and their tokens
   DecodeEnd de;                      // the slices' drafts, summed
   double spec_tok = 1, spec_ms = 0;  // the drafts' rate (SpecRate) from slice to slice
   double t_done = 0;                 // DSGB10_END_EARLY: when its DONE went out inside its run (0: not yet), and its reason
@@ -1714,6 +1743,35 @@ class Server {
     for (const fe::ImageSpan& sp : f.rq.spans)
       if ((int)(sp.start + sp.rows) > q) { clear_imgs = true; break; }
     // ---- prefill [q, n): chunks of prefill_rows; a short remainder as one step
+    // DSGB10_PREFILL_INTERLEAVE: gaps between the chunks of a request's first prefill, while no image row is to come
+    const Interleave& il = interleave_cfg();
+    const bool gaps_on = il.steps > 0 && !resume;
+    // the last chunk with chunks of prefill_rows; kept as it is when it is a short one (it may take the step path)
+    const int tail = [&] {
+      const int r = (n - q) % o_.prefill_rows;
+      return r > 0 && r <= o_.small_rows ? r : 0;
+    }();
+    // the rows of the chunk at `at`: prefill_rows, or il.rows while a paused request could decode in the gaps
+    const bool adapt = gaps_on && il.rows > 0 && il.rows < o_.prefill_rows && f.rq.spans.empty();
+    auto chunk_rows = [&](int at) {
+      const int rem = n - tail - at;
+      if (rem <= 0) return n - at;
+      if (!adapt || !can_gap()) return std::min(o_.prefill_rows, rem);
+      if (rem <= o_.prefill_rows && rem - il.rows <= o_.small_rows) return rem;  // no chunk of a few rows after it
+      const int R = std::min(il.rows, rem);
+      return rem - R > 0 && rem - R <= o_.small_rows ? rem - o_.small_rows - 1 : R;  // nor here
+    };
+    // whether the chunk [at, at + R) takes the step path: only the short last chunk that chunks of prefill_rows
+    // make (at their boundary), as before; a chunk that only interleave's rows made short keeps the prefill path.
+    // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a
+    // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)
+    const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
+    auto step_path = [&](int at, int R) {
+      bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
+      for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > at;
+      return R <= o_.small_rows && (at - q) % o_.prefill_rows == 0 && R == std::min(o_.prefill_rows, n - at) && !ced &&
+             !img && step_ok;
+    };
     int pos = q;
     model::SampleOut first{};
     int first_row = 0;
@@ -1723,7 +1781,7 @@ class Server {
         cancelled = true;
         break;
       }
-      const int R = std::min(o_.prefill_rows, n - pos);
+      const int R = chunk_rows(pos);
       const bool last = pos + R == n;
       Cmd c{};
       c.slot = s;
@@ -1735,12 +1793,7 @@ class Server {
         if (sn >= 128 && c.n_snaps < kMaxSnaps && (!o_.snap_thin || keep_snap(sn, n, o_.snap_every)))
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
       wd_.started = now_s();
-      bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
-      for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
-      // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a
-      // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)
-      const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
-      if (R <= o_.small_rows && !ced && !img && step_ok) {
+      if (step_path(pos, R)) {
         all_pf = false;
         c.op = kCmdRows;
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
@@ -1754,7 +1807,8 @@ class Server {
         c.op = kCmdPrefill;
         c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0);
         const int rest = n - pos - R;
-        c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        if (!adapt) c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
+        else if (rest > 0) c.next = step_path(pos + R, chunk_rows(pos + R)) ? 0 : chunk_rows(pos + R);  // the next chunk's
         for (int i = 0; i < c.n_snaps; ++i)
           if (ced && c.snaps[i] < n) S->enc_snaps.push_back(c.snaps[i]);  // the replay covers only one at n
         issue(c);
@@ -1769,6 +1823,12 @@ class Server {
       wd_.started = 0;
       S->hist.insert(S->hist.end(), prompt.begin() + pos, prompt.begin() + pos + R);
       pos += R;
+      // DSGB10_PREFILL_INTERLEAVE: a gap after every chunk but the last, once no image row is to come
+      if (gaps_on && pos < n) {
+        bool img_left = false;
+        for (const fe::ImageSpan& sp : f.rq.spans) img_left = img_left || (int)(sp.start + sp.rows) > pos;
+        if (!img_left) interleave(f, pos, n);
+      }
     }
     if (clear_imgs) {  // vision: the spans are for this prompt's chunks only
       Cmd c{};
@@ -1921,6 +1981,71 @@ class Server {
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
   }
 
+  // Whether flight f's session is live in a slot that holds what it may reach (it can decode without a prefill).
+  bool live(const Flight& f) const {
+    const auto it = sess_.find(f.rq.h.session_id);
+    return it != sess_.end() && it->second.slot >= 0 && fits(it->second.slot, need_clamped(f.rq));
+  }
+  // DSGB10_PREFILL_INTERLEAVE: whether a gap would have a request to decode. Not while time-slicing keeps a request
+  // without its slot: it waits for the prefill's end, and the gaps would make that wait longer.
+  bool can_gap() const {
+    bool any = false;
+    for (const Flight& f : rot_) {
+      const bool l = live(f);
+      if (!l && o_.slice > 0) return false;
+      any = any || l;
+    }
+    return any;
+  }
+
+  // A gap in flight P's prefill (go(), DSGB10_PREFILL_INTERLEAVE), after its chunk that ended at pos of n: the
+  // waiting requests whose sessions are live in their slots, from the front of the turns and as many as there are
+  // slots, decode together (or one alone) for about K steps, then wait again where they were in the turns. The
+  // others (their sessions lost their slots: they would need a prefill of their own) keep their places. Nothing
+  // here takes a slot, starts a prefill or touches P's: its session is in flight and live in its slot (every
+  // command pins it), and the next chunk's command takes its slot back (use_slot). The control word ends the run
+  // on every rank at the same step, as an arrival's pause does; a waiting submit does not (it waits for P anyway).
+  void interleave(Flight& P, int pos, int n) {
+    sweep();  // the cancelled waiting requests end now
+    if (Io::cancelled(P.rq) || !can_gap()) return;  // a cancelled prefill ends at its next chunk, with no gap
+    std::vector<size_t> at;  // the gap's flights' places in the turns
+    std::vector<Flight> fl;
+    for (size_t i = 0; i < rot_.size() && fl.size() < slot_.size(); ++i)
+      if (live(rot_[i])) at.push_back(i), fl.push_back(std::move(rot_[i]));
+    if (fl.empty()) return;
+    const double t0 = now_s();
+    std::vector<int> out0(fl.size());
+    for (size_t k = 0; k < fl.size(); ++k) fl[k].paused_s += t0 - fl[k].t_paused, out0[k] = (int)fl[k].out.size();
+    const int K = interleave_cfg().steps;
+    std::vector<uint32_t> why(fl.size());
+    int steps = 0;
+    if (fl.size() == 1) why[0] = decode_one(fl[0], false, K, &steps);
+    else decode_batch(fl, false, why, K, &steps);
+    const double t1 = now_s();
+    int tok = 0;
+    // back in their places, those that wait again; the others end (finish: DONE, the session kept or freed)
+    std::vector<std::pair<Flight, uint32_t>> ended;
+    std::deque<Flight> rot;
+    for (size_t i = 0, j = 0; i < rot_.size(); ++i) {
+      if (j >= at.size() || at[j] != i) {
+        rot.push_back(std::move(rot_[i]));
+        continue;
+      }
+      Flight& f = fl[j];
+      f.t_paused = t1;
+      ++f.gaps;
+      f.gap_tok += (int)f.out.size() - out0[j];
+      tok += (int)f.out.size() - out0[j];
+      if (why[j] == kPaused || why[j] == kTurn) rot.push_back(std::move(f));
+      else ended.emplace_back(std::move(f), why[j]);
+      ++j;
+    }
+    rot_ = std::move(rot);
+    std::printf("serve: req %llu gap at %d of %d: %zu requests, %d steps seen, %d tokens in %.1f ms\n",
+                (unsigned long long)P.rq.h.req_id, pos, n, fl.size(), steps, tok, 1e3 * (t1 - t0));
+    for (auto& [f, w] : ended) finish(f, w);
+  }
+
   // Session S's history for a run that feeds the flight's next token at pos: the positions before it (one
   // more, the token's own, when a run before fed it: it goes in again, with the same KV).
   void rejoin(Session& S, int pos, uint64_t req) {
@@ -1931,8 +2056,9 @@ class Server {
   }
 
   // Flight f's run alone, in its slot: the decode loop (speculative with drafts, unless --no-spec) from its
-  // next token on. Its end (fe::k*), or kPaused / kTurn.
-  uint32_t decode_one(Flight& f, bool turns) {
+  // next token on. Its end (fe::k*), or kPaused / kTurn. With a budget (a prefill's gap, interleave) it pauses
+  // after that many steps instead of for a new request; *steps: the steps it ran.
+  uint32_t decode_one(Flight& f, bool turns, int budget = 0, int* steps = nullptr) {
     const fe::SubmitHeader& h = f.rq.h;
     Session* S = find(h.session_id);
     const int pos = (int)(f.rq.prompt.size() + f.out.size()) - 1, max_new = (int)h.max_new_tokens;
@@ -1962,7 +2088,10 @@ class Server {
     issue(c);
     std::vector<int32_t> samples;
     bool ctl = false, cancel = false, pause = false;
+    uint32_t seq = 0;  // the step of the last sample (SampleOut::seq), to count the steps the callback saw
+    int n_steps = 0;
     const DecodeEnd e = decode_loop(m_, c, wd_, [&](int, const model::SampleOut& o, int row) {
+      if (!n_steps || o.seq != seq) seq = o.seq, ++n_steps;
       samples.push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
       if (cancel) return;
@@ -1973,12 +2102,14 @@ class Server {
       }
       tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
       f.out.push_back(o.row[row].token);
-      if (!ctl && io_.submit_waiting() && admissible()) {  // a new request: this one pauses for its prefill
+      // a new request: this one pauses for its prefill (in a prefill's gap: after `budget` steps)
+      if (!ctl && (budget > 0 ? n_steps >= budget : io_.submit_waiting() && admissible())) {
         m_.set_ctl(1);
         ctl = pause = true;
       }
     });
     if (ctl) m_.set_ctl(0);
+    if (steps) *steps = n_steps;
     f.dec_s += now_s() - t_dec;
     f.decoded += e.sampled;
     f.spec_tok = e.spec_tok, f.spec_ms = e.spec_ms;
@@ -2001,7 +2132,7 @@ class Server {
   // The flights' run together, each in its own slot: a row of each per step (batch_loop), or with drafts
   // (spec_batch_loop, B3) when the server has them and the batch is small enough for a draft each; with
   // drafts the last one left pauses, to go on alone. Each one's end (fe::k*), or kPaused / kTurn, in why.
-  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why) {
+  void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int budget = 0, int* steps = nullptr) {
     const int n = (int)fl.size();
     const bool drafts = o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
@@ -2025,7 +2156,7 @@ class Server {
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
     c.n = n;
     c.slot = e[0].slot;
-    c.flags = o_.spec ? kBatchSolo : 0;
+    c.flags = o_.spec && budget <= 0 ? kBatchSolo : 0;  // in a gap the last one left stays in the batch to its end
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;
@@ -2049,7 +2180,10 @@ class Server {
       f.t_done = now_s(), f.why_done = reason;
       ++gone;
     };
+    uint32_t seq = 0;  // the step of the last sample (SampleOut::seq), to count the steps the callback saw
+    int n_steps = 0;
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
+      if (!n_steps || o.seq != seq) seq = o.seq, ++n_steps;
       Flight& f = fl[k];
       samples[k].push_back(o.row[row].token);
       if (f.tu.dec1_ms < 0) f.tu.dec1_ms = 1e3 * (now_s() - t_dec);
@@ -2070,7 +2204,10 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl_hi & kCtlPauseHi) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
+      // (in a prefill's gap: after `budget` steps, whatever waits)
+      if (!(ctl_hi & kCtlPauseHi) &&
+          (budget > 0 ? n_steps >= budget
+                      : (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible())))
         m_.set_ctl(ctl, ctl_hi |= kCtlPauseHi);
     };
     std::vector<BatchEnd> end(n);
@@ -2083,6 +2220,7 @@ class Server {
       end = batch_loop(m_, c, e, wd_, cb);
     }
     if (ctl || ctl_hi) m_.set_ctl(0, 0);
+    if (steps) *steps = n_steps;
     const double dt = now_s() - t_dec;
     std::string ends;
     for (int k = 0; k < n; ++k) {
@@ -2202,6 +2340,10 @@ class Server {
     if (f.slices > 1 || f.paused_s >= 0.005 || f.batched)
       std::snprintf(sl, sizeof sl, "; %d slices, paused %.2f s, resumes %.1f ms, %d tokens in batches", f.slices,
                     f.paused_s, 1e3 * f.resume_s, f.batched);
+    if (f.gaps) {  // DSGB10_PREFILL_INTERLEAVE
+      const size_t at = std::strlen(sl);
+      std::snprintf(sl + at, sizeof sl - at, "; %d tokens in %d prefill gaps", f.gap_tok, f.gaps);
+    }
     if (f.t_done > 0) {
       const size_t at = std::strlen(sl);
       std::snprintf(sl + at, sizeof sl - at, "; done sent %.1f ms before its run returned", 1e3 * (now_s() - f.t_done));
