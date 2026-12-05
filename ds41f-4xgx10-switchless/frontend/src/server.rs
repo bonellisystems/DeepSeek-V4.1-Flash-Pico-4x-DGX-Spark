@@ -1927,6 +1927,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
                         calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
                     }
                 }
+                Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) => {}
             }
         }
         match end {
@@ -1997,6 +1998,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             Ok(g) => g,
             Err(e) => return last(e).await,
         };
+        gen.parser.set_stream_tools(true);
         dump(&app, &req, &p, &gen);
         let id = format!("chatcmpl-{}", app.random_hex(24));
         let created = now_secs();
@@ -2037,6 +2039,22 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                         }
                         emitted_calls += 1;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
+                    }
+                    Delta::ToolCallStart(i, name) => {
+                        if !p.parallel_tool_calls && emitted_calls >= 1 {
+                            continue;
+                        }
+                        emitted_calls += 1;
+                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, "{".into())]})
+                    }
+                    Delta::ToolCallArgs(i, frag) => {
+                        if !p.parallel_tool_calls && i >= 1 {
+                            continue;
+                        }
+                        if frag.is_empty() {
+                            continue;
+                        }
+                        json!({"tool_calls": [{"index": i, "function": {"arguments": frag}}]})
                     }
                 };
                 let lp = step_lp.take().unwrap_or(Value::Null);
