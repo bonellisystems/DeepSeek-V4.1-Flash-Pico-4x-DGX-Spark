@@ -504,6 +504,7 @@ fn enccheck(args: &[String]) {
                     let (mut r, mut ct, mut calls) = (String::new(), String::new(), Vec::new());
                     for d in out {
                         match d {
+                            Delta::MalformedToolCall => report(&name, "stream rejected malformed tool markup".into()),
                             Delta::Reasoning(s) => r.push_str(&s),
                             Delta::Content(s) => ct.push_str(&s),
                             Delta::ToolCall(_, n, a) => calls.push((n, a)),
