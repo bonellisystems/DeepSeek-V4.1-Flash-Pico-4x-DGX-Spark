@@ -115,13 +115,28 @@ sudo bash ~/dsgb10/setup-nic-hairpin.sh status   # verify skip_sw in_hw rules + 
 ./smoke.sh
 ```
 
-OpenAI-compatible endpoint: **`http://<RANK0_IP>:8888/v1`** (Bearer token in `$HOME/api-key`, served model ID `DeepSeek-V4.1-Flash-1017` plus opt-in `DeepSeek-V4.1-Flash-1017-loop` when `LOOP_ADAPTER_DIR` is present, `1,048,576` max context, **126 concurrent slots** or `SLOTS=82 BIG_SLOTS=2` dual-1M profile).
+OpenAI-compatible endpoint: **`http://<RANK0_IP>:8888/v1`** (put rank 0's LAN address in `LISTEN_ADDR` first; the default is loopback only) (Bearer token in `$HOME/api-key`, served model ID `DeepSeek-V4.1-Flash-1017` plus opt-in `DeepSeek-V4.1-Flash-1017-loop` when `LOOP_ADAPTER_DIR` is present, `1,048,576` max context, **126 concurrent slots** or `SLOTS=82 BIG_SLOTS=2` dual-1M profile).
 
 Day-to-day controls:
 - `./status.sh` — service health, `/v1/models`, 4-node unified RAM, ConnectX-7 hardware counters.
 - `./stop.sh` (or `./stop.sh --forget` to clear kept KV sessions).
 - `PROFILE=lossless ./start.sh` — switch to strictly exact FP16/BF16 mode without editing `.env`.
 - Optional wide-ON latency tuning: `PICO_EXTRA="--setenv DSGB10_DRAFT_WIDE_ND=64:4,80:3" ./start.sh` (lifts `126u ON` to `1,443.1 tok/s` and trims `ITL p95` by `14–28 ms`).
+
+
+### Optional: Running on a Switch Instead of the Ring
+
+The engine also runs with every Spark cabled to a RoCE-capable switch (one port per Spark, both PCI domains of that port), no ring cables and no hairpin:
+
+- **Addressing:** give each Spark's two netdevs of the cabled port (e.g. `enp1s0f0np0` and `enP2p1s0f0np0`) an address on two subnets, one per domain (`10.40.0.N/24` and `10.40.1.N/24`), MTU 9000. In `fleet.conf`, each rank's `NEXT_IP<d>` and `PREV_IP<d>` are both its own address on domain `d`, and `GID_INDEX` is the RoCE v2 IPv4 GID of those netdevs (check `show_gids`; it was `5` on our boxes, not `3`).
+- **Devices:** `NEXT_DEV<d>` and `PREV_DEV<d>` both name the cabled port's device on domain `d` (`rocep1s0f0` and `roceP2p1s0f0` for port f0). If some Sparks are cabled on f0 and others on f1 (ASUS GX10 and Acer GN100 boxes often end up that way), override per box with `RANK<r>_NEXT_DEV<d>` / `RANK<r>_PREV_DEV<d>`.
+- **`.env`:** `USE_HAIRPIN=0` and `PICO_EXTRA="--setenv DSGB10_RING_DIRECT=2 --setenv DSGB10_RING_RSBAL=1"` (every rank writes to the others directly; see [CHANGES.md](CHANGES.md): these two are for a switch only).
+
+Measured this way on 4 Sparks (two ASUS GX10, two Acer GN100), each with **one** 200G link to the switch, `max-speed`, abliterated weights, thinking off, 512-token replies: `129 tok/s` at 1 user, `416` at 16, `819` at 64, `1,000` at 126. One user matches the ring; at high concurrency it reaches about 65% of the ring's numbers, since each Spark has half the ring's link bandwidth.
+
+### Optional: Start at Boot (systemd)
+
+A unit on rank 0 can run `./start.sh` as a `Type=oneshot` service with `RemainAfterExit=yes` (the supervisor detaches) and `ExecStop` running `engine/server/service.sh stop` with `FLEET` set. It needs `LimitMEMLOCK=infinity`: systemd's default locked-memory limit makes rank 0's RDMA registration fail (`ibv_reg_mr: Cannot allocate memory`, exit 134), while an SSH login shell usually has no such limit. Have it wait (`ExecStartPre`) until ranks 1–3 answer over SSH, since they boot on their own.
 
 ---
 
@@ -265,6 +280,8 @@ Measured with `inspect_ai 0.3.294` + `inspect_evals 0.30.0` at `C=32` concurrent
   cd ds41f-4xgx10-switchless
   DSGB10_RING_DIRECT=3 DSGB10_RING_RSBAL=1 FLEET=../fleet.conf engine/comm/run4.sh engine/build/comm/ring_test
   ```
+- **Ranks 1–3 abort at start with `cfmlp_wave12.bin: 0 words`:** the CF-MLP file is read at rank 0's path on every box. `start.sh` now copies it to the workers; on an older checkout, copy it to the same path on each Spark (or set `CF_MLP_FILE` to a path that exists on all four).
+- **Started from systemd, rank 0 exits with `ibv_reg_mr ... Cannot allocate memory`:** add `LimitMEMLOCK=infinity` to the unit.
 - **Need bit-exact zero-KL reproducibility:** Run `PROFILE=lossless ./start.sh` (see [docs/TUNING.md](docs/TUNING.md)).
 
 ---
