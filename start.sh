@@ -131,6 +131,29 @@ case "$PROFILE" in
     ;;
 esac
 
+# DSGB10_CF_MLP is passed to every rank as rank 0's absolute path, and each worker opens that path on its
+# own disk; the default ($ROOT/cfmlp_wave12.bin) exists only where the repo is checked out, so without
+# this a worker reads "0 words" and aborts. Copy the file to the same path on ranks 1-3 when it is missing
+# there or differs.
+stage_on_workers() {  # FILE
+  local f=$1 w sum
+  sum=$(sha256sum "$f" | cut -d' ' -f1)
+  . "$SRC/engine/server/fleet.sh"
+  fleet_load "$FLEET" || exit 2
+  for w in "${FLEET_WORKERS[@]}"; do
+    if [ "$(ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$w" "sha256sum '$f' 2>/dev/null | cut -d' ' -f1")" != "$sum" ]; then
+      echo "Copying $f to $w"
+      ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$w" "mkdir -p '$(dirname "$f")'" &&
+        scp -q -o BatchMode=yes -o ConnectTimeout=10 "$f" "$w:$f" ||
+        { echo "ERROR: could not copy $f to $w"; exit 1; }
+    fi
+  done
+}
+case "$PROFILE" in
+  max-speed) stage_on_workers "$CF_MLP_FILE" ;;
+  lossless) stage_on_workers "$CF_MLP_LOSSLESS_FILE" ;;
+esac
+
 if [ "$ENABLE_VISION" = "1" ]; then
   "$ROOT/vision-enc.sh" || echo "WARNING: vision sidecar failed to start; text serving continues."
 fi
