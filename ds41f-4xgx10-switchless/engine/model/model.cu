@@ -2,6 +2,7 @@
 // single-pass mHC, Attention, Indexer, Compressor, MoE, Engram, ParallelHead); docs/engine.md has the
 // per-step sequence and where each collective sits.
 #include "model/model.h"
+#include "common/hostwait.h"
 
 #include <algorithm>
 #include <climits>
@@ -1565,10 +1566,14 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  // DSGB10_HOST_WFE=1: park on the sample's seq word (the GPU's write wakes the core) instead of spinning
+  static const bool hw = hostwait::on();
+  static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_WAIT_NS", 1000000);
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
+    if (hw) hostwait::park(&o.seq, s, hw_ns);
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;
