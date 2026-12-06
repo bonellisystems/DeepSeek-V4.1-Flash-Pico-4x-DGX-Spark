@@ -56,8 +56,7 @@ inline uint64_t deadline(uint32_t ns) {
   return ticks() + f * ns / 1000000000ull + 1;
 }
 inline void wfet(uint64_t dl) {
-  register uint64_t x0 asm("x0") = dl;
-  asm volatile(".inst 0xd5031000" ::"r"(x0) : "memory");  // wfet x0
+  asm volatile("mov x0, %0\n\t.inst 0xd5031000" ::"r"(dl) : "x0", "memory");  // wfet x0
 }
 inline uint64_t ldaxr(const uint64_t* p) {
   uint64_t v;
