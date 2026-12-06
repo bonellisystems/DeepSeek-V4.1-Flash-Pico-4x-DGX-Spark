@@ -12,7 +12,7 @@ use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
 use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
-use crate::tokenizer::{StreamDecoder, Tokenizer};
+use crate::tokenizer::{StreamDecoder, TokenText, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1270,10 +1270,10 @@ impl Gen {
                                 "top_logprobs": tops
                             }));
                         }
-                        let mut text = String::new();
-                        self.dec.push(&self.app.tok, id, &mut text);
-                        let (pass, hit) = self.stopper.push(&text);
-                        self.parser.push(&pass, out);
+                        let mut text = TokenText::default();
+                        self.dec.push_tokens(&self.app.tok, id, &mut text);
+                        let (pass, hit) = self.stopper.push_tokens(text);
+                        self.parser.push_tokens(&pass, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
@@ -1319,24 +1319,23 @@ impl Gen {
                             let reserve = self.reserve_left;
                             self.reserve_left = 0;
                             self.cached_phase1.get_or_insert(d.cached_tokens);
-                            let in_reas = self.parser.in_reasoning();
-                            let answer_so_far: u32 = if in_reas {
-                                0
-                            } else {
-                                self.ids
-                                    .iter()
-                                    .position(|&x| x == te_id)
-                                    .map_or(0, |p| self.ids.len().saturating_sub(p + 1) as u32)
-                            };
+                            // The stop matcher can be holding the real closing atom as part of
+                            // a possible stop prefix. Its ID still establishes answer continuation.
+                            let think_end = self.ids.iter().position(|&id| id == te_id);
+                            let in_reas = self.parser.in_reasoning() && think_end.is_none();
+                            let answer_so_far = think_end
+                                .map_or(0, |at| self.ids.len().saturating_sub(at + 1) as u32);
                             let extra_budget = reserve.saturating_sub(answer_so_far);
                             if extra_budget > 0 {
-                                let mut rest = String::new();
-                                self.dec.finish(&mut rest);
+                                let mut rest = TokenText::default();
+                                self.dec.finish_tokens(&mut rest);
                                 if !rest.is_empty() {
-                                    let (pass, _hit) = self.stopper.push(&rest);
-                                    self.parser.push(&pass, out);
+                                    let (pass, hit) = self.stopper.push_tokens(rest);
+                                    self.parser.push_tokens(&pass, out);
+                                    if hit {
+                                        self.stopped = Some(Finish::Stop);
+                                    }
                                 }
-                                let wrap_text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n";
                                 let wrap_ids: Vec<u32> = if in_reas {
                                     let pre_ids = self.app.tok.encode(
                                         "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n",
@@ -1352,21 +1351,11 @@ impl Gen {
                                 };
                                 let prefix_len = self.prompt_ids.len() + self.ids.len();
                                 let total_len = prefix_len + wrap_ids.len();
-                                if total_len < self.ctx_limit {
+                                if self.stopped.is_none() && total_len < self.ctx_limit {
                                     let mut full_prompt = Vec::with_capacity(total_len);
                                     full_prompt.extend_from_slice(&self.prompt_ids);
                                     full_prompt.extend_from_slice(&self.ids);
                                     full_prompt.extend_from_slice(&wrap_ids);
-                                    for &wid in &wrap_ids {
-                                        self.ids.push(wid);
-                                        let tb = self.app.tok.token_bytes(wid);
-                                        self.gen_bytes.extend_from_slice(tb);
-                                        self.gen_ends.push(self.gen_bytes.len());
-                                    }
-                                    self.kept = self.ids.len();
-                                    if in_reas {
-                                        self.parser.push(wrap_text, out);
-                                    }
                                     let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
                                     let submit2 = Submit {
                                         req_id: 0,
@@ -1387,6 +1376,24 @@ impl Gen {
                                     };
                                     match self.app.engine.submit(submit2) {
                                         Ok((req_id2, rx2)) => {
+                                            for &wid in &wrap_ids {
+                                                self.ids.push(wid);
+                                                let tb = self.app.tok.token_bytes(wid);
+                                                self.gen_bytes.extend_from_slice(tb);
+                                                self.gen_ends.push(self.gen_bytes.len());
+                                            }
+                                            self.kept = self.ids.len();
+                                            if in_reas {
+                                                // The injected cue is outside model stop matching. Release
+                                                // preceding output before the cue so neither its text nor its
+                                                // stop prefix can be carried across that insertion.
+                                                self.parser.push_tokens(&self.stopper.finish_tokens(), out);
+                                                let mut wrap = TokenText::default();
+                                                for &id in &wrap_ids {
+                                                    self.dec.push_tokens(&self.app.tok, id, &mut wrap);
+                                                }
+                                                self.parser.push_tokens(&wrap, out);
+                                            }
                                             eprintln!(
                                                 "req {} -> {} session {}: thinking reserve {} (+{} answer tok after {} tok)",
                                                 self.req_id,
@@ -1474,13 +1481,15 @@ impl Gen {
 
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush(&mut self, out: &mut Vec<Delta>) {
-        let mut rest = String::new();
-        self.dec.finish(&mut rest);
-        let (pass, hit) = self.stopper.push(&rest);
-        self.parser.push(&pass, out);
-        if !hit {
-            let tail = self.stopper.finish();
-            self.parser.push(&tail, out);
+        let mut rest = TokenText::default();
+        self.dec.finish_tokens(&mut rest);
+        let (pass, hit) = self.stopper.push_tokens(rest);
+        self.parser.push_tokens(&pass, out);
+        if hit {
+            self.stopped = Some(Finish::Stop);
+        } else {
+            let tail = self.stopper.finish_tokens();
+            self.parser.push_tokens(&tail, out);
         }
     }
 
@@ -1612,7 +1621,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser: StreamParser::with_token_ids(p.mode, p.tools, p.tool_prefill.clone(), &app.tok),
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
@@ -1822,7 +1831,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser: StreamParser::with_token_ids(p.mode, p.tools, p.tool_prefill.clone(), &app.tok),
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
