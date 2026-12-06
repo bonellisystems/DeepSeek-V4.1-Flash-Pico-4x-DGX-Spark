@@ -1,5 +1,5 @@
 // Host waits that park the core instead of spinning: DSGB10_HOST_WFE=1 on an aarch64 Linux host with
-// FEAT_WFxT (GB10's cores have it). Off (unset or anything but 1) the waits spin exactly as before.
+// FEAT_WFxT (GB10's cores have it). Unset (or 0) the waits spin exactly as before; see mask().
 //
 // park(p, old, ns) arms the core's exclusive monitor on *p with LDAXR and, if *p still holds `old`, waits in
 // WFET until a write to that cache line (the GPU's over C2C, the NIC's, another core's) clears the monitor,
@@ -17,21 +17,26 @@
 
 namespace hostwait {
 
-inline bool on() {
-  static const bool v = [] {
+// DSGB10_HOST_WFE: a mask of the waits that park. 1 the step wait (main thread), 2 the ring proxy, 4 the
+// Engram worker; 7 all three. Unset or 0: every wait spins as before.
+inline int mask() {
+  static const int v = [] {
     const char* e = std::getenv("DSGB10_HOST_WFE");
-    if (!e || e[0] != '1' || e[1]) return false;
+    const int m = e ? (int)std::strtol(e, nullptr, 10) & 7 : 0;
+    if (!m) return 0;
 #if defined(__aarch64__) && defined(__linux__)
     if (getauxval(AT_HWCAP2) & (1UL << 31)) {  // HWCAP2_WFXT
-      std::fprintf(stderr, "hostwait: host waits park in WFET instead of spinning (DSGB10_HOST_WFE=1)\n");
-      return true;
+      std::fprintf(stderr, "hostwait: waits park in WFET instead of spinning (DSGB10_HOST_WFE=%d:%s%s%s)\n", m,
+                   m & 1 ? " step" : "", m & 2 ? " proxy" : "", m & 4 ? " engram" : "");
+      return m;
     }
 #endif
-    std::fprintf(stderr, "hostwait: DSGB10_HOST_WFE=1, but this CPU has no WFET: waits spin as before\n");
-    return false;
+    std::fprintf(stderr, "hostwait: DSGB10_HOST_WFE set, but this CPU has no WFET: waits spin as before\n");
+    return 0;
   }();
   return v;
 }
+inline bool on(int bit) { return (mask() & bit) != 0; }
 
 // A wait's bound in nanoseconds from the environment (a positive integer), else `dflt`.
 inline uint32_t env_ns(const char* name, uint32_t dflt) {

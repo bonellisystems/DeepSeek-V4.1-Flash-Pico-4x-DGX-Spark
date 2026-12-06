@@ -1019,7 +1019,7 @@ void Ring::Impl::proxy_loop() {
   bool worked = false;
   // DSGB10_HOST_WFE=1: after a round with no work, park on the next post flag (the GPU's write wakes the core)
   // for at most DSGB10_HOST_WFE_PROXY_NS (completions are polled again by then)
-  const bool hw = hostwait::on();
+  const bool hw = hostwait::on(2);
   const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_PROXY_NS", 2000);
   while (!stop.load(std::memory_order_relaxed)) {
     bool rw = false;

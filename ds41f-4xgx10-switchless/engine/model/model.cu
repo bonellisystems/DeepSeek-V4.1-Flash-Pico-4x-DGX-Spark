@@ -1567,7 +1567,7 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
   // DSGB10_HOST_WFE=1: park on the sample's seq word (the GPU's write wakes the core) instead of spinning
-  static const bool hw = hostwait::on();
+  static const bool hw = hostwait::on(1);
   static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_WAIT_NS", 1000000);
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
