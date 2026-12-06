@@ -1,4 +1,4 @@
-// Host waits that park the core instead of spinning: DSGB10_HOST_WFE=1 on an aarch64 Linux host with
+// Host waits that park the core instead of spinning: DSGB10_HOST_WFE (a mask, see mask()) on an aarch64 Linux host with
 // FEAT_WFxT (GB10's cores have it). Unset (or 0) the waits spin exactly as before; see mask().
 //
 // park(p, old, ns) arms the core's exclusive monitor on *p with LDAXR and, if *p still holds `old`, waits in

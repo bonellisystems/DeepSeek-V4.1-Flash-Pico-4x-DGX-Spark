@@ -483,7 +483,7 @@ struct Store::Impl {
         continue;
       }
       if (t - last < spin_ns) {  // spin: lowest latency for the next request or completion
-        // DSGB10_HOST_WFE=1: park on the queue's tail (submit()'s store wakes the core), at most
+        // DSGB10_HOST_WFE & 4: park on the queue's tail (submit()'s store wakes the core), at most
         // DSGB10_HOST_WFE_ENGRAM_NS, so completions are reaped as before
         static const bool hw = hostwait::on(4);
         static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_ENGRAM_NS", 5000);
