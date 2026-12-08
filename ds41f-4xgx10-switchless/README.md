@@ -248,7 +248,10 @@ Anything else returns HTTP 400 with that list. The names stand for the model's n
 `ultra` 95, `max` 100. The names this server took before the validation (`low`, `medium`, `high`,
 `xhigh`, `max`) keep the values they had, so existing clients get the same prompt. The hints guide how
 thoroughly the model reasons, rather than imposing a reasoning-token limit. Reasoning comes back in
-`reasoning_content`. How much is taken from `chat_template_kwargs`' `reasoning_effort` when it is
+`reasoning_content`. With `--vllm-compat`, dsfront follows vLLM's DeepSeek V4.1 chat template
+instead: thinking is on unless a request or `--no-thinking` turns it off, an on-switch wins over an
+off-switch, `minimal` is 50, `medium` 75 and `ultra` 100, and reasoning also comes back in `reasoning`
+(`null` on a non-streamed answer without thinking). How much is taken from `chat_template_kwargs`' `reasoning_effort` when it is
 there, else the top-level one, else `reasoning`'s; an effort inside `chat_template_kwargs` alone does
 not switch thinking on. A request that sends only fields and values the server took before these
 changes is answered as before (same mode, same effort), with one exception: a request that carried both
