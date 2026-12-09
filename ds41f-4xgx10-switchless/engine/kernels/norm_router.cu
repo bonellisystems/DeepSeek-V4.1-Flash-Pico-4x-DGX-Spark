@@ -202,6 +202,9 @@ __global__ void __launch_bounds__(128) k_oea_pass2(const float* __restrict__ log
                                                    bool dsml_guard, bool think_guard) {
   __shared__ uint32_t cmask[16];
   const int tid = threadIdx.x, lane = tid & 31;
+  // Launched with PDL after k_oea_pass1: wait for pass 1's atomicOr's into g_oea_cmask to be complete and visible
+  // before reading the core. Without this wait, a CTA could read part of the core or none of it.
+  pdl_wait();
   if (tid < 16) cmask[tid] = g_oea_cmask[tid];
   __syncthreads();
   pdl_launch_dependents();
