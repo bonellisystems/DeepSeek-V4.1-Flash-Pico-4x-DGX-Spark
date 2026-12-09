@@ -43,7 +43,7 @@ fn usage() -> ! {
                                 request is prepared (docs/vision.md)
       --max-image-rows N        the most image tokens (embedding rows) the images of one request may
                                 take together: 40000; more is answered 400. Memory on rank 0's box
-                                follows rows, not the number of images (docs/vision.md); at most 110000
+                                follows uncached rows with FLAG_IMAGES_TAIL (docs/vision.md); at most 1048576
       --max-image-rows-in-flight N
                                 the most image tokens the image requests being answered may take
                                 together: 80000 (two full requests). A request with images that does
@@ -325,6 +325,7 @@ mod limit_tests {
         assert_eq!(max_body_bytes(&args("dsfront serve --max-body-mb 256")), 256 << 20);
         assert_eq!(max_image_rows(&args("dsfront serve")), 40_000);
         assert_eq!(max_image_rows(&args("dsfront serve --max-image-rows 99400")), 99_400);
+        assert_eq!(max_image_rows(&args("dsfront serve --max-image-rows 655360")), 655_360);
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve")), 80_000, "two full requests unless set");
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 40000")), 40_000);
         assert_eq!(max_image_rows_in_flight(&args("dsfront serve --max-image-rows-in-flight 200000")), 200_000);
