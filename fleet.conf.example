@@ -21,6 +21,9 @@ NEXT_DEV1=roceP2p1s0f0
 PREV_DEV0=rocep1s0f1
 PREV_DEV1=roceP2p1s0f1
 GID_INDEX=3
+# Optional per-box overrides (switched fleets whose boxes are cabled on different ports):
+#   RANK<r>_NEXT_DEV0 / RANK<r>_NEXT_DEV1 / RANK<r>_PREV_DEV0 / RANK<r>_PREV_DEV1
+# See README.md, "Running on a switch".
 
 BIN_DIR=~/dsgb10/bin
 LOG_DIR=~/dsgb10/logs

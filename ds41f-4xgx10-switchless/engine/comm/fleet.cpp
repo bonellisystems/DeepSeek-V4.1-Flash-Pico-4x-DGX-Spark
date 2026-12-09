@@ -61,6 +61,8 @@ Fleet read_fleet(const std::string& file) {
     for (int d = 0; d < kDomains; d++) {
       keys[p + "NEXT_IP" + std::to_string(d)] = &R.next_ip[d];
       keys[p + "PREV_IP" + std::to_string(d)] = &R.prev_ip[d];
+      keys[p + "NEXT_DEV" + std::to_string(d)] = &R.next_dev[d];
+      keys[p + "PREV_DEV" + std::to_string(d)] = &R.prev_dev[d];
     }
     keys[p + "WEIGHTS"] = &R.weights;
     keys[p + "HASHMAP"] = &R.hashmap;
@@ -100,10 +102,15 @@ Fleet read_fleet(const std::string& file) {
   const long g = std::strtol(gid.c_str(), &end, 10);
   if (*end || g < 0 || g > 255) die("comm: %s: GID_INDEX=%s is not an index", file.c_str(), gid.c_str());
   F.gid_index = (int)g;
-  for (int d = 0; d < kDomains; d++) {
-    need("NEXT_DEV" + std::to_string(d), F.next_dev[d]);
-    need("PREV_DEV" + std::to_string(d), F.prev_dev[d]);
-  }
+  // Per-box device names (mixed fleets, e.g. ASUS GX10 on port 1 and Acer GN100 on port 0 of a switch):
+  // RANK<r>_NEXT_DEV<d> / RANK<r>_PREV_DEV<d> override NEXT_DEV<d> / PREV_DEV<d> for that box.
+  for (int r = 0; r < kRanks; r++)
+    for (int d = 0; d < kDomains; d++) {
+      RankAddr& R = F.rank[r];
+      const std::string p = "RANK" + std::to_string(r) + "_", dd = std::to_string(d);
+      if (R.next_dev[d].empty()) { need("NEXT_DEV" + dd + " (or " + p + "NEXT_DEV" + dd + ")", F.next_dev[d]); R.next_dev[d] = F.next_dev[d]; }
+      if (R.prev_dev[d].empty()) { need("PREV_DEV" + dd + " (or " + p + "PREV_DEV" + dd + ")", F.prev_dev[d]); R.prev_dev[d] = F.prev_dev[d]; }
+    }
   for (int r = 0; r < kRanks; r++) {
     RankAddr& R = F.rank[r];
     const std::string p = "RANK" + std::to_string(r) + "_";

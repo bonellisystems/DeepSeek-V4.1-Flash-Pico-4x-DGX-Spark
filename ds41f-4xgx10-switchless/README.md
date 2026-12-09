@@ -153,7 +153,8 @@ values have no spaces or quotes, and in a path a leading `~/` is the home on the
 
 | Key | What it is |
 |---|---|
-| `NEXT_DEV0`, `NEXT_DEV1`, `PREV_DEV0`, `PREV_DEV1`, `GID_INDEX` | port f0's RDMA devices on PCI domains 0 and 2 (to rank r + 1), and port f1's (from rank r − 1), the same names on every box; the RoCE v2 GID index of the links' addresses, the same on every device |
+| `NEXT_DEV0`, `NEXT_DEV1`, `PREV_DEV0`, `PREV_DEV1`, `GID_INDEX` | port f0's RDMA devices on PCI domains 0 and 2 (to rank r + 1), and port f1's (from rank r − 1), the same names on every box unless a rank overrides them; the RoCE v2 GID index of the links' addresses, the same on every device |
+| `RANK<r>_NEXT_DEV0`, `RANK<r>_NEXT_DEV1`, `RANK<r>_PREV_DEV0`, `RANK<r>_PREV_DEV1` | optional: this box's own RDMA devices in place of `NEXT_DEV<d>` / `PREV_DEV<d>`, for a switched fleet whose boxes are cabled on different ports |
 | `BIN_DIR`, `LOG_DIR`, `SERVICE_DIR`, `RING_LOCK` | on every box: the engine and `fleet.conf`, the ranks' logs, service.sh's state; on rank 0, in a directory that exists: the lock every job on the ring holds |
 | `RANK<r>_NAME`, `RANK<r>_HOSTNAME`, `RANK<r>_SSH` | the box's name in logs (optional); its `hostname`, by which a rank started without `--rank` finds itself; how rank 0 reaches ranks 1–3 (an address, or `user@host`) |
 | `RANK<r>_NEXT_IP0`, `RANK<r>_NEXT_IP1`, `RANK<r>_PREV_IP0`, `RANK<r>_PREV_IP1` | its addresses on the links to rank r + 1 and from rank r − 1, PCI domains 0 and 2; `PREV_IP0` also takes the start's TCP handshake (port 18620) |
