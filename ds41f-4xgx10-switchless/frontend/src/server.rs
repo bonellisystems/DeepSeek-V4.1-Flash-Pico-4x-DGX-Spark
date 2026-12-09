@@ -47,6 +47,10 @@ pub struct ServerConfig {
     /// The chat encoding: the weights' own encoding.py (V4.1, or 1017's).
     pub encoding: Encoding,
     pub default_thinking: bool,
+    /// Match vLLM's DeepSeek V4.1 chat template (`--vllm-compat`): thinking on unless --no-thinking,
+    /// effort minimal 50 / medium 75 / ultra 100, an on switch beats an off switch, and a `reasoning`
+    /// field next to `reasoning_content`.
+    pub vllm_compat: bool,
     pub default_temperature: f32,
     pub default_top_p: f32,
     /// Optional cap on reasoning tokens before answer reserve triggers (`--thinking-budget`, 0 = use request max_tokens).
@@ -554,6 +558,23 @@ pub fn effort_budget(v: Option<&Value>, default: i64) -> Result<i64, String> {
     }
 }
 
+/// The effort a request names, with vLLM's DeepSeek V4.1 aliases when `vllm` is set: `minimal` is 50,
+/// `medium` 75 and `ultra` 100. Everything else is `effort_budget`'s.
+pub fn effort_budget_compat(v: Option<&Value>, default: i64, vllm: bool) -> Result<i64, String> {
+    if vllm {
+        if let Some(Value::String(s)) = v {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "minimal" => return Ok(50),
+                "medium" => return Ok(75),
+                "ultra" => return Ok(100),
+                _ => {}
+            }
+        }
+    }
+    effort_budget(v, default)
+}
+
 fn bool_opt(m: &Map<String, Value>, k: &str) -> Result<Option<bool>, String> {
     match m.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -885,7 +906,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let nested_reasoning_effort = given(reasoning.and_then(|c| c.get("reasoning_effort")));
     let mut effort_off = false;
     for effort in [&top_effort, &template_effort, &nested_effort, &nested_reasoning_effort].into_iter().flatten() {
-        effort_off |= effort_budget(Some(effort), cfg.default_effort)? == 0;
+        effort_off |= effort_budget_compat(Some(effort), cfg.default_effort, cfg.vllm_compat)? == 0;
     }
     let switch = |v: Option<&'_ Value>| v.filter(|v| !v.is_null()).map(|v| truthy(Some(v)));
     let switches = [
@@ -894,12 +915,12 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         switch(ctk.and_then(|c| c.get("enable_thinking"))),
         switch(reasoning.and_then(|c| c.get("enabled"))),
     ];
-    let off = effort_off || switches.contains(&Some(false));
+    let off = effort_off || (switches.contains(&Some(false)) && !(cfg.vllm_compat && switches.contains(&Some(true))));
     let asked = switches.contains(&Some(true)) || top_effort.is_some() || nested_effort.is_some();
     let thinking = !off && (asked || cfg.default_thinking);
     // `reasoning.effort`, when the key is there at all, hides `reasoning.reasoning_effort` (as before)
     let nested = given(reasoning.and_then(|c| c.get("effort").or_else(|| c.get("reasoning_effort"))));
-    let effort = effort_budget(template_effort.as_ref().or(top_effort.as_ref()).or(nested.as_ref()), cfg.default_effort)?;
+    let effort = effort_budget_compat(template_effort.as_ref().or(top_effort.as_ref()).or(nested.as_ref()), cfg.default_effort, cfg.vllm_compat)?;
     // The encoder accepts 1-100 even in chat mode, where it omits the effort prefix.
     let budget = json!(if effort == 0 { cfg.default_effort } else { effort });
     let mode = if thinking { ThinkingMode::Thinking } else { ThinkingMode::Chat };
@@ -1942,6 +1963,11 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
     if p.mode == ThinkingMode::Thinking {
         message["reasoning_content"] = json!(reasoning);
+        if app.cfg.vllm_compat {
+            message["reasoning"] = json!(reasoning);
+        }
+    } else if app.cfg.vllm_compat {
+        message["reasoning"] = Value::Null;
     }
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
@@ -2023,7 +2049,13 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             };
             for d in out.drain(..) {
                 let delta = match d {
-                    Delta::Reasoning(s) => json!({"reasoning_content": s}),
+                    Delta::Reasoning(s) => {
+                        if app.cfg.vllm_compat {
+                            json!({"reasoning_content": s, "reasoning": s})
+                        } else {
+                            json!({"reasoning_content": s})
+                        }
+                    }
                     Delta::Content(s) => {
                         let clean = jfilter.push(&s);
                         if clean.is_empty() {
@@ -2094,6 +2126,7 @@ pub(crate) mod tests {
             default_effort: 75,
             encoding: Encoding::V41,
             default_thinking: false,
+            vllm_compat: false,
             default_temperature: 1.0,
             default_top_p: 0.95,
             thinking_budget: 0,
@@ -2240,6 +2273,27 @@ pub(crate) mod tests {
             r["reasoning_effort"] = json!("none");
             assert_eq!(prepare(&cfg, &r).unwrap().mode, ThinkingMode::Chat);
         }
+    }
+
+    #[test]
+    fn vllm_compat() {
+        // (a) vLLM's effort aliases
+        for &(name, compat, plain) in &[("minimal", 50, 1), ("medium", 75, 75), ("ultra", 100, 95)] {
+            let v = json!(name);
+            assert_eq!(effort_budget_compat(Some(&v), 75, true).unwrap(), compat);
+            assert_eq!(effort_budget_compat(Some(&v), 75, false).unwrap(), plain);
+        }
+        // (b) an on switch beats an off switch
+        let compat = ServerConfig { vllm_compat: true, default_thinking: true, ..cfg() };
+        let plain = ServerConfig { default_thinking: true, ..cfg() };
+        let mut r = request();
+        r["chat_template_kwargs"] = json!({"thinking": false, "enable_thinking": true});
+        assert_eq!(prepare(&compat, &r).unwrap().mode, ThinkingMode::Thinking);
+        assert_eq!(prepare(&plain, &r).unwrap().mode, ThinkingMode::Chat);
+        // (c) reasoning_effort none is chat mode
+        let mut r = request();
+        r["reasoning_effort"] = json!("none");
+        assert_eq!(prepare(&compat, &r).unwrap().mode, ThinkingMode::Chat);
     }
 
     #[test]

@@ -21,6 +21,9 @@ fn usage() -> ! {
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
+      --vllm-compat             match vLLM's DeepSeek V4.1 template: thinking on unless --no-thinking,
+                                effort minimal 50 / medium 75 / ultra 100, an on switch beats an off
+                                switch, and a `reasoning` field next to `reasoning_content`
       --prediction              pass a request's `prediction` (OpenAI's predicted outputs: type content)
                                 to the engine as drafts (an engine with DSGB10_COPY=1 only; off: ignored)
       --prediction-max N        the most prediction tokens sent: 65536
@@ -132,7 +135,7 @@ fn serve(args: &[String]) {
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),
         encoding: encoding_opt(args),
-        default_thinking: default_thinking(args),
+        default_thinking: if args.iter().any(|a| a == "--vllm-compat") { default_thinking_compat(args) } else { default_thinking(args) },
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
         thinking_budget: parse_opt(args, "--thinking-budget", 0u32),
@@ -146,6 +149,7 @@ fn serve(args: &[String]) {
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),
+        vllm_compat: args.iter().any(|a| a == "--vllm-compat"),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -267,6 +271,12 @@ fn mock_engine(args: &[String]) {
 /// default out; when both are given, the later one wins.
 fn default_thinking(args: &[String]) -> bool {
     args.iter().rev().find(|a| *a == "--thinking" || *a == "--no-thinking").is_some_and(|a| a == "--thinking")
+}
+
+/// Thinking for requests that do not say, under --vllm-compat: on, unless --no-thinking is given (the
+/// later of --thinking and --no-thinking still wins).
+fn default_thinking_compat(args: &[String]) -> bool {
+    args.iter().rev().find(|a| *a == "--thinking" || *a == "--no-thinking").map_or(true, |a| a == "--thinking")
 }
 
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -565,7 +575,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::default_thinking;
+    use super::{default_thinking, default_thinking_compat};
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -578,5 +588,10 @@ mod tests {
         assert!(!default_thinking(&args("dsfront serve --no-thinking")));
         assert!(!default_thinking(&args("dsfront serve --thinking --no-thinking")), "the later flag wins");
         assert!(default_thinking(&args("dsfront serve --no-thinking --model-name m --thinking")));
+        assert!(default_thinking_compat(&args("dsfront serve")), "compat: on unless asked off");
+        assert!(default_thinking_compat(&args("dsfront serve --thinking")));
+        assert!(!default_thinking_compat(&args("dsfront serve --no-thinking")));
+        assert!(!default_thinking_compat(&args("dsfront serve --thinking --no-thinking")), "the later flag wins");
+        assert!(default_thinking_compat(&args("dsfront serve --no-thinking --model-name m --thinking")));
     }
 }
