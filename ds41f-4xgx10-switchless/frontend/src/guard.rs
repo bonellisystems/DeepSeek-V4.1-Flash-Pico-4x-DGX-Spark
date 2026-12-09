@@ -1,25 +1,33 @@
 //! Stop strings and the repetition-loop guard, applied to the generated stream.
 
+use crate::tokenizer::TokenText;
+
 /// Finds the client's stop strings in streamed text, holding back a tail that could be the start
 /// of one. The stop string itself is not passed on.
 pub struct StopMatcher {
     stops: Vec<String>,
-    buf: String,
+    buf: TokenText,
 }
 
 impl StopMatcher {
     pub fn new(stops: Vec<String>) -> Self {
-        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: String::new() }
+        StopMatcher { stops: stops.into_iter().filter(|s| !s.is_empty()).collect(), buf: TokenText::default() }
     }
 
     /// Text that can be passed on, and whether a stop string ended it.
     pub fn push(&mut self, s: &str) -> (String, bool) {
+        let (out, hit) = self.push_tokens(TokenText::plain(s));
+        (out.text, hit)
+    }
+
+    /// Client stop strings match literal bytes of either origin; carry the surviving ID evidence.
+    pub fn push_tokens(&mut self, s: TokenText) -> (TokenText, bool) {
         if self.stops.is_empty() {
-            return (s.to_string(), false);
+            return (s, false);
         }
-        self.buf.push_str(s);
+        self.buf.append(&s);
         if let Some(p) = self.stops.iter().filter_map(|st| self.buf.find(st.as_str())).min() {
-            let out = self.buf[..p].to_string();
+            let out = self.buf.take_prefix(p);
             self.buf.clear();
             return (out, true);
         }
@@ -33,15 +41,17 @@ impl StopMatcher {
                 }
             }
         }
-        let n = self.buf.len() - keep;
-        let out = self.buf[..n].to_string();
-        self.buf.drain(..n);
+        let n = self.buf.whole_atom_prefix(self.buf.len() - keep);
+        let out = self.buf.take_prefix(n);
         (out, false)
     }
 
-    /// End of the stream: the held-back tail is ordinary text after all.
+    /// End of the stream: the tail did not complete a client stop. Its token origin is unchanged.
+    pub fn finish_tokens(&mut self) -> TokenText { std::mem::take(&mut self.buf) }
+
+    /// Explicit text-only compatibility API.
     pub fn finish(&mut self) -> String {
-        std::mem::take(&mut self.buf)
+        self.finish_tokens().text
     }
 }
 
@@ -130,6 +140,38 @@ mod tests {
         assert_eq!((c.as_str(), s3), ("x", false));
         let (d, s4) = m.push("\nrest");
         assert_eq!((d.as_str(), s4), ("", true));
+    }
+
+    #[test]
+    fn stop_matcher_keeps_an_atom_intact_until_a_stop_is_decided() {
+        use crate::tokenizer::{boundary_test_tokenizer, StreamDecoder};
+
+        let tok = boundary_test_tokenizer();
+        let id = tok.added_id("</think>").unwrap();
+        let mut text = TokenText::plain("a");
+        StreamDecoder::default().push_tokens(&tok, id, &mut text);
+
+        let mut stop = StopMatcher::new(vec!["think>XYZ".into()]);
+        let (prefix, hit) = stop.push_tokens(text.clone());
+        assert_eq!((&*prefix, hit), ("a", false));
+        let (released, hit) = stop.push_tokens(TokenText::plain("Q"));
+        assert_eq!((&*released, hit), ("</think>Q", false));
+        assert!(released.has_atom(0, "</think>".len(), id));
+
+        let mut stop = StopMatcher::new(vec!["think>XYZ".into()]);
+        assert!(!stop.push_tokens(text.clone()).1);
+        let tail = stop.finish_tokens();
+        assert!(tail.has_atom(0, "</think>".len(), id));
+
+        let mut stop = StopMatcher::new(vec!["think>XYZ".into()]);
+        assert!(!stop.push_tokens(text).1);
+        let (clipped, hit) = stop.push_tokens(TokenText::plain("XYZ"));
+        assert_eq!((clipped, hit), (TokenText::plain("</"), true));
+        assert!(stop.finish_tokens().is_empty());
+
+        let mut stop = StopMatcher::new(vec!["think>XYZ".into()]);
+        assert_eq!(stop.push("a</think>"), ("a</".into(), false));
+        assert_eq!(stop.push("XYZ"), ("".into(), true));
     }
 
     #[test]
