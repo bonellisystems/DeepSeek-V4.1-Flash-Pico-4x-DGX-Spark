@@ -1642,6 +1642,7 @@ int Model::Impl::spec_batch_check(const SpecBatch& b, bool given) {
     if (!b.on[k]) continue;
     ++S;
     if (b.slot[k] < 0 || b.slot[k] >= nslots) die("model: batch spec entry %d in slot %d", k, b.slot[k]);
+    if (unit_of[b.slot[k]] < 0) die("model: batch spec entry %d slot %d unbound", k, b.slot[k]);
     for (int q = 0; q < k; ++q)
       if (b.on[q] && b.slot[q] == b.slot[k]) die("model: batch spec entries %d and %d share slot %d", q, k, b.slot[k]);
     if (b.cap[k] < 0 || b.cap[k] > ops::kDrafts || 1 + b.cap[k] > kMaxSessRows)
@@ -1671,7 +1672,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     ++R;
   }
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = 0;
+    in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
@@ -1685,7 +1686,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq);
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, engram_pad_rows(R, 0));  // wide64: match captured body engram_seg
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);
@@ -1751,6 +1752,7 @@ int Model::spec_layout(uint64_t n, const ops::SpecState* ss, ops::StepIn* d, int
 }
 const std::vector<int32_t>& Model::history(int slot) const {
   if (slot < 0 || slot >= d_->nslots) die("model: history of slot %d", slot);
+  if (d_->unit_of[slot] < 0) die("model: history of unbound slot %d", slot);
   return d_->hist_of(d_->unit_of[slot]);
 }
 unsigned Model::spec_batch_mismatches() const {
