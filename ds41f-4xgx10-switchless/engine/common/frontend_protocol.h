@@ -48,6 +48,7 @@ enum SubmitFlags : uint32_t {
   kFlagExact = 32,
   // Wave 12: opt-in R5-A@300 recurrent-depth looping (d=2; default d=1 untouched).
   kFlagLoop = 64,
+  kFlagImagesTail = 128,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -59,7 +60,7 @@ struct ImageSpan {
   uint64_t hash;  // of the image's bytes (logs)
 };
 constexpr int kImageDim = 5120;
-constexpr uint32_t kMaxImages = 100;
+constexpr uint32_t kMaxImages = 2048;
 constexpr uint32_t kMaxImageRows = 1100;
 constexpr uint32_t kImageTokenId = 129264;
 

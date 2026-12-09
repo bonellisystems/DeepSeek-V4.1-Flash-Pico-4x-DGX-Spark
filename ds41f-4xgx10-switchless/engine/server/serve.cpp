@@ -83,7 +83,7 @@ namespace srv {
 namespace {
 
 // Image rows plus room for a 1M-token prompt and framing; matches frontend/src/protocol.rs.
-constexpr uint32_t kMaxFrame = fe::kMaxImages * fe::kMaxImageRows * fe::kImageDim * 2u + (8u << 20);
+constexpr uint32_t kMaxFrame = 100000u * fe::kImageDim * 2u + (16u << 20);
 constexpr int kIoCpu = 12;
 
 std::atomic<bool> g_stop{false};
@@ -139,6 +139,7 @@ struct Request {
   std::vector<int32_t> stop, prompt;
   double t_recv = 0;
   // vision (fe::kFlagImages): the image spans and their rows, bf16 [sum rows][kImageDim]; empty for text
+  uint32_t row_span0 = 0;
   std::vector<fe::ImageSpan> spans;
   std::vector<uint16_t> img;
   std::vector<int32_t> pred;  // copy drafts (fe::kFlagPrediction): the client's prediction as token ids
@@ -281,21 +282,30 @@ class Io {
         for (int32_t& t : r.pred)
           if (t < 0 || t >= model::kVocab) t = -1;  // never a draft
       }
-      if (r.h.flags & fe::kFlagImages) {  // vision: n, the spans, their rows
-        uint32_t ni = 0;
+      if (r.h.flags & fe::kFlagImages) {  // vision: n, [row_span0], the spans, their tail rows
+        if (p.size() < base + 4) return false;
+        uint32_t ni = 0, span0 = 0;
         std::memcpy(&ni, p.data() + base, 4);
-        if (ni < 1 || ni > fe::kMaxImages || p.size() < base + 4 + ni * sizeof(fe::ImageSpan)) return false;
-        r.spans.resize(ni);
-        std::memcpy(r.spans.data(), p.data() + base + 4, ni * sizeof(fe::ImageSpan));
-        size_t rows = 0;
-        for (const auto& s : r.spans) {
-          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
-          rows += s.rows;
+        size_t hdr_b = 4;
+        if (r.h.flags & fe::kFlagImagesTail) {
+          if (p.size() < base + 8) return false;
+          std::memcpy(&span0, p.data() + base + 4, 4);
+          hdr_b = 8;
         }
-        const size_t off = base + 4 + ni * sizeof(fe::ImageSpan);
+        if (ni < 1 || ni > fe::kMaxImages || span0 > ni || p.size() < base + hdr_b + ni * sizeof(fe::ImageSpan)) return false;
+        r.row_span0 = span0;
+        r.spans.resize(ni);
+        std::memcpy(r.spans.data(), p.data() + base + hdr_b, ni * sizeof(fe::ImageSpan));
+        size_t rows = 0;
+        for (uint32_t i = 0; i < ni; ++i) {
+          const auto& s = r.spans[i];
+          if (s.rows < 3 || s.rows > fe::kMaxImageRows) return false;
+          if (i >= span0) rows += s.rows;
+        }
+        const size_t off = base + hdr_b + ni * sizeof(fe::ImageSpan);
         if (p.size() != off + rows * fe::kImageDim * 2) return false;
         r.img.resize(rows * fe::kImageDim);
-        std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
+        if (!r.img.empty()) std::memcpy(r.img.data(), p.data() + off, r.img.size() * 2);
       }
       r.conn = c;
       r.t_recv = now_s();
@@ -1580,6 +1590,13 @@ class Server {
     }
     const Plan pl = src ? choose(*src, src_live, p, n) : Plan{};
     const int q = pl.q;
+    if (f.rq.row_span0 > 0 && (int)(f.rq.spans[f.rq.row_span0 - 1].start + f.rq.spans[f.rq.row_span0 - 1].rows) > q) {
+      done(f.rq, fe::kError, 0, 0, f.t_start, 0, "IMAGE_PREFIX_MISS:" + std::to_string(q));
+      Io::forget(f.rq);
+      flying_.erase(h.session_id);
+      if (later_.erase(h.session_id) > 0) release(h.session_id);
+      return false;
+    }
     const int lvl = reuse_exact();
     const int src_pf = src ? src->pf : 0;  // WARM: the source's prefill frontier (S may be src: read it now)
     bool all_pf = true;                    // every row of this run went through the prefill path
@@ -1707,7 +1724,8 @@ class Server {
       bool need_imgs = false;
       for (const fe::ImageSpan& sp : f.rq.spans)
         if ((int)(sp.start + sp.rows) > q) { need_imgs = true; break; }
-      if (need_imgs) images(f.rq);
+      if (need_imgs) images(f.rq, q);
+      if (!resume && !f.rq.img.empty()) std::vector<uint16_t>().swap(f.rq.img);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     bool clear_imgs = false;
@@ -1818,22 +1836,38 @@ class Server {
     return true;
   }
 
-  // Vision: rq's spans and rows to every rank (kCmdImages), for the prefill chunks that follow.
-  void images(const Request& rq) {
+  // Vision: send ONLY uncached spans (start + rows > q) and their rows to every rank (kCmdImages).
+  void images(const Request& rq, int q) {
     const double t0 = now_s();
+    std::vector<int32_t> lo, hi;
+    size_t tail_off = 0, send_off = 0, send_rows = 0;
+    bool started = false;
+    for (size_t i = 0; i < rq.spans.size(); ++i) {
+      const auto& sp = rq.spans[i];
+      const bool has_data = i >= rq.row_span0;
+      if ((int)(sp.start + sp.rows) > q) {
+        if (!has_data) die("serve: missing image rows for span %zu at %u (q=%d, row_span0=%u)", i, sp.start, q, rq.row_span0);
+        if (!started) { send_off = tail_off; started = true; }
+        lo.push_back((int32_t)sp.start);
+        hi.push_back((int32_t)(sp.start + sp.rows));
+        send_rows += sp.rows;
+      }
+      if (has_data) tail_off += sp.rows;
+    }
+    if (lo.empty()) return;
     Cmd c{};
     c.op = kCmdImages;
-    c.n = (int)rq.spans.size();
+    c.n = (int)lo.size();
     issue(c);
-    std::vector<int32_t> lh(2 * rq.spans.size());
-    for (size_t i = 0; i < rq.spans.size(); ++i)
-      lh[i] = (int32_t)rq.spans[i].start, lh[rq.spans.size() + i] = (int32_t)(rq.spans[i].start + rq.spans[i].rows);
+    std::vector<int32_t> lh(2 * lo.size());
+    std::copy(lo.begin(), lo.end(), lh.begin());
+    std::copy(hi.begin(), hi.end(), lh.begin() + lo.size());
     bcast_payload(ring_, lh.data(), lh.size() * 4, 0);
-    std::vector<uint16_t> rows(rq.img);
-    bcast_payload(ring_, rows.data(), rows.size() * 2, 0);
-    m_.set_images(c.n, lh.data(), lh.data() + c.n, rows.data());
-    std::printf("serve: req %llu images: %d spans, %zu rows, sent to every rank in %.1f ms\n",
-                (unsigned long long)rq.h.req_id, c.n, rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    const uint16_t* ptr = rq.img.data() + send_off * fe::kImageDim;
+    bcast_payload(ring_, const_cast<uint16_t*>(ptr), send_rows * fe::kImageDim * 2, 0);
+    m_.set_images(c.n, lh.data(), lh.data() + c.n, ptr);
+    std::printf("serve: req %llu images: %d/%zu spans, %zu rows, sent to every rank in %.1f ms\n",
+                (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), send_rows, 1e3 * (now_s() - t0));
   }
 
   bool ended(Flight& f, uint32_t why) {

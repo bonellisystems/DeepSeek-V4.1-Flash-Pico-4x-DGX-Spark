@@ -20,15 +20,15 @@ pub const IMAGE_TOKEN_ID: u32 = 129264;
 pub const IMAGE_DIM: usize = 5120;
 /// The encoder's JSON reply for images is a few hundred bytes per image.
 const MAX_HEADER: usize = 16 << 20;
-pub const MAX_IMAGES: usize = 100;
+pub const MAX_IMAGES: usize = 2048;
 pub const MAX_IMAGE_ROWS: usize = 1100;
 /// The default cap on the rows (image tokens) of all the images of one request (--max-image-rows).
-/// Memory follows rows, not the number of images: a row is 10 KiB here (bf16 x 5120) and again in the
-/// engine, so 100 full-size images (994 rows each) are ~1 GB per copy. 40,000 rows is what 100 images
-/// of ~380 rows, or 40 full-size ones, take.
+/// Memory follows uncached rows with FLAG_IMAGES_TAIL: cached historical spans send only 16-byte headers.
 pub const DEFAULT_MAX_IMAGE_ROWS: usize = 40_000;
-/// What the engine's frame limit has room for; --max-image-rows cannot be raised past it.
-pub const MAX_TOTAL_IMAGE_ROWS: usize = MAX_IMAGES * MAX_IMAGE_ROWS;
+/// Maximum cumulative image rows across a 1M-context conversation (--max-image-rows ceiling).
+pub const MAX_TOTAL_IMAGE_ROWS: usize = 1_048_576;
+/// Maximum uncached image rows sent in a single IPC SUBMIT frame (~640 MiB bf16); larger cold histories warm in chunks.
+pub const MAX_COLD_CHUNK_ROWS: usize = 64_000;
 
 /// The default for --max-image-rows-in-flight: two requests at the default request cap.
 pub const DEFAULT_MAX_IMAGE_ROWS_IN_FLIGHT: usize = 2 * DEFAULT_MAX_IMAGE_ROWS;
@@ -275,6 +275,28 @@ pub fn payload(starts: &[u32], e: Encoded) -> Vec<u8> {
     v
 }
 
+/// Tail-only SUBMIT image payload (`FLAG_IMAGES | FLAG_IMAGES_TAIL`):
+/// `u32 n_images, u32 row_span0, ImageSpan[n_images], bf16 rows for spans[row_span0..n_images)`.
+/// Historical KV-cached spans (`0..row_span0`) carry only their 16-byte `(start, rows, hash)` header (`0` row bytes).
+pub fn payload_tail(starts: &[u32], rows: &[u32], hashes: &[u64], row_span0: usize, tail_rows_data: &[u8]) -> Vec<u8> {
+    assert_eq!(starts.len(), rows.len(), "one span per image");
+    assert_eq!(starts.len(), hashes.len(), "one hash per image");
+    assert!(row_span0 <= starts.len(), "row_span0 within spans");
+    let expected_rows: usize = rows[row_span0..].iter().map(|&r| r as usize).sum();
+    assert_eq!(tail_rows_data.len(), expected_rows * IMAGE_DIM * 2, "tail row bytes match spans[row_span0..]");
+    let hdr = 8 + 16 * starts.len();
+    let mut v = Vec::with_capacity(hdr + tail_rows_data.len());
+    v.extend_from_slice(&(starts.len() as u32).to_le_bytes());
+    v.extend_from_slice(&(row_span0 as u32).to_le_bytes());
+    for i in 0..starts.len() {
+        v.extend_from_slice(&starts[i].to_le_bytes());
+        v.extend_from_slice(&rows[i].to_le_bytes());
+        v.extend_from_slice(&hashes[i].to_le_bytes());
+    }
+    v.extend_from_slice(tail_rows_data);
+    v
+}
+
 /// The encoder's request, serialised from the image records in place.
 #[derive(serde::Serialize)]
 struct EncodeRequest<'a> {
@@ -398,7 +420,7 @@ pub(crate) mod tests {
         assert_eq!(rows_estimate(1, DEFAULT_MAX_IMAGE_ROWS), 1100);
         assert_eq!(rows_estimate(36, DEFAULT_MAX_IMAGE_ROWS), 39_600);
         assert_eq!(rows_estimate(37, DEFAULT_MAX_IMAGE_ROWS), 40_000);
-        assert_eq!(rows_estimate(100, usize::MAX), MAX_TOTAL_IMAGE_ROWS);
+        assert_eq!(rows_estimate(MAX_IMAGES, usize::MAX), MAX_TOTAL_IMAGE_ROWS);
         let b = RowsInFlight::new(10);
         let x = b.reserve(6).unwrap();
         assert_eq!(b.reserve(5).unwrap_err(), 6, "5 more do not fit: told what is in flight, and nothing is taken");
@@ -475,7 +497,7 @@ pub(crate) mod tests {
         let (addr, enc) = fake_encoder(reply_with_rows(&[3]), true).await;
         encode(&addr, &records(1), T, usize::MAX).await.unwrap();
         assert_eq!(enc.await.unwrap()["max_rows"], MAX_TOTAL_IMAGE_ROWS);
-        assert!(MAX_TOTAL_IMAGE_ROWS * IMAGE_DIM * 2 + (8 << 20) <= crate::protocol::MAX_FRAME);
+        assert!(MAX_COLD_CHUNK_ROWS * IMAGE_DIM * 2 + (16 << 20) <= crate::protocol::MAX_FRAME);
     }
 
     #[tokio::test]
@@ -490,9 +512,9 @@ pub(crate) mod tests {
         let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert_eq!(e, "cannot read the image: cannot identify image file");
         assert!(is_request_error(&e));
-        // more than 100 images never reaches the encoder
-        let e = encode("127.0.0.1:1", &records(101), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert_eq!(e, "at most 100 images per request");
+        // more than MAX_IMAGES images never reaches the encoder
+        let e = encode("127.0.0.1:1", &records(MAX_IMAGES + 1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        assert_eq!(e, format!("at most {MAX_IMAGES} images per request"));
         // a broken or absent encoder is not the request's fault
         let (addr, _enc) = fake_encoder(reply_with_rows(&[3, 3]), true).await;
         let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
@@ -502,5 +524,30 @@ pub(crate) mod tests {
         let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string();
         let e = encode(&gone, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
         assert!(e.starts_with("the image encoder is not reachable") && !is_request_error(&e), "{e}");
+    }
+
+    #[test]
+    fn payload_tail_round_trips_zero_and_partial_rows() {
+        use crate::protocol::{Frame, Submit, FLAG_IMAGES, FLAG_IMAGES_TAIL, FLAG_KEEP, T_SUBMIT};
+        let (ids, starts) = expand(&[10, IMAGE_TOKEN_ID, 20, IMAGE_TOKEN_ID, 30], &[3, 4]).unwrap();
+        // 1. All spans cached (row_span0 == 2): 0 bf16 row bytes transmitted!
+        let p_zero = payload_tail(&starts, &[3, 4], &[0xaa, 0xbb], 2, &[]);
+        assert_eq!(p_zero.len(), 8 + 2 * 16);
+        let sub0 = Submit {
+            req_id: 1, session_id: 9, base_session_id: 0, seed: 0, temperature: 0.0, top_p: 1.0, top_k: 0,
+            max_new_tokens: 8, flags: FLAG_KEEP | FLAG_IMAGES | FLAG_IMAGES_TAIL, n_top_logprobs: 0,
+            prefix_hint: ids.len() as u32, stop_ids: vec![1], prompt: ids.clone(), images: Some(p_zero), prediction: vec![],
+        };
+        let bytes0 = Frame::Submit(sub0.clone()).encode();
+        let Frame::Submit(dec0) = Frame::decode(T_SUBMIT, &bytes0[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!(dec0.image_spans().unwrap(), vec![(starts[0], 3, 0xaa), (starts[1], 4, 0xbb)]);
+
+        // 2. Only last span uncached (row_span0 == 1): only 4 rows transmitted!
+        let tail1 = vec![0x42u8; 4 * IMAGE_DIM * 2];
+        let p_one = payload_tail(&starts, &[3, 4], &[0xaa, 0xbb], 1, &tail1);
+        let sub1 = Submit { images: Some(p_one), ..sub0 };
+        let bytes1 = Frame::Submit(sub1).encode();
+        let Frame::Submit(dec1) = Frame::decode(T_SUBMIT, &bytes1[8..], |_| 0).unwrap() else { panic!() };
+        assert_eq!(dec1.image_spans().unwrap(), vec![(starts[0], 3, 0xaa), (starts[1], 4, 0xbb)]);
     }
 }

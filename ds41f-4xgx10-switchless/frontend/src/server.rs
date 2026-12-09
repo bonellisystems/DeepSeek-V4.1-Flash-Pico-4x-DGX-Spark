@@ -80,9 +80,13 @@ pub struct ServerConfig {
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
 
 /// Bounded in-memory LRU cache of ViT-encoded inline images (`data:` / base64 only, never remote URLs)
-/// so multi-turn image follow-ups skip the ~500 ms ViT encoder round-trip.
-const IMG_CACHE_MAX_ENTRIES: usize = 16;
-const IMG_CACHE_MAX_BYTES: usize = 160 << 20;
+/// plus a lightweight 4,096-entry metadata table (`(rows, hash)`, ~128 KiB total RAM) so multi-turn
+/// 1M-context conversations with hundreds of already-KV-cached images skip both ViT encoding and IPC
+/// bf16 tensor copies completely (`FLAG_IMAGES_TAIL`).
+const IMG_META_MAX_ENTRIES: usize = 4096;
+const IMG_CACHE_MAX_ENTRIES: usize = 64;
+const IMG_CACHE_MAX_BYTES: usize = 256 << 20;
+const VIT_ENCODE_BATCH_SIZE: usize = 16;
 
 struct CachedImage {
     key: (u64, u64, usize),
@@ -94,11 +98,12 @@ struct CachedImage {
 struct ImgCache {
     entries: VecDeque<CachedImage>,
     total_bytes: usize,
+    meta: VecDeque<((u64, u64, usize), u32, u64)>,
 }
 
 impl ImgCache {
     fn new() -> Self {
-        ImgCache { entries: VecDeque::new(), total_bytes: 0 }
+        ImgCache { entries: VecDeque::new(), total_bytes: 0, meta: VecDeque::new() }
     }
 
     fn get(&mut self, key: (u64, u64, usize)) -> Option<(u32, u64, Vec<u8>)> {
@@ -109,7 +114,35 @@ impl ImgCache {
         Some(out)
     }
 
+    fn get_meta(&mut self, key: (u64, u64, usize)) -> Option<(u32, u64)> {
+        let pos = self.meta.iter().position(|m| m.0 == key)?;
+        let m = self.meta.remove(pos)?;
+        self.meta.push_back(m);
+        Some((m.1, m.2))
+    }
+
+    fn insert_meta(&mut self, key: (u64, u64, usize), rows: u32, hash: u64) {
+        if let Some(pos) = self.meta.iter().position(|m| m.0 == key) {
+            self.meta.remove(pos);
+        }
+        while self.meta.len() >= IMG_META_MAX_ENTRIES {
+            self.meta.pop_front();
+        }
+        self.meta.push_back((key, rows, hash));
+    }
+
+    fn count_meta_misses(&self, records: &[Value]) -> usize {
+        records
+            .iter()
+            .filter(|rec| match inline_image_cache_key(rec) {
+                Some(k) => !self.meta.iter().any(|m| m.0 == k),
+                None => true,
+            })
+            .count()
+    }
+
     fn insert(&mut self, key: (u64, u64, usize), rows: u32, hash: u64, bytes: Vec<u8>) {
+        self.insert_meta(key, rows, hash);
         if bytes.len() > 32 << 20 {
             return;
         }
@@ -308,6 +341,7 @@ const IMAGE_RETRY_AFTER_S: u64 = 5;
 /// ones ahead of it take, and that queue would need a bound and a time limit of its own; the clients'
 /// SDKs retry a 429 after Retry-After by themselves. A text request has no images and is never
 /// counted, delayed or refused here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::RowsInFlight>, p: &mut Prepared) -> Result<(), Response> {
     if p.images.is_empty() {
         return Ok(());
@@ -324,6 +358,40 @@ pub(crate) fn hold_image_rows(cfg: &ServerConfig, budget: &Arc<crate::vision::Ro
                 "too much image work in flight: the image requests being answered hold {in_flight} of {} image tokens (--max-image-rows-in-flight) and this request's {} images and video frames may take up to {rows}; try again in a few seconds",
                 budget.max(),
                 p.images.len()
+            );
+            let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
+            resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
+            Err(resp)
+        }
+    }
+}
+
+/// Reserve in-flight image rows strictly for uncached images (images not yet in `ImgCache::meta`),
+/// so historical already-seen images in multi-turn conversations never consume ViT concurrency budget
+/// or trigger spurious 429 collisions across concurrent agents.
+fn hold_uncached_image_rows(app: &App, p: &mut Prepared) -> Result<(), Response> {
+    if p.images.is_empty() {
+        return Ok(());
+    }
+    let uncached = app.img_cache.lock().unwrap().count_meta_misses(&p.images);
+    if uncached == 0 {
+        return Ok(());
+    }
+    let rows = crate::vision::rows_estimate(uncached, app.cfg.max_image_rows);
+    match app.image_rows.reserve(rows) {
+        Ok(held) => {
+            p.rows_held = Some(held);
+            Ok(())
+        }
+        Err(in_flight) => {
+            eprintln!(
+                "image rows in flight: {in_flight} of {}; a request with {uncached} uncached images (of {} total, up to {rows} rows) is answered 429",
+                app.image_rows.max(),
+                p.images.len()
+            );
+            let msg = format!(
+                "too much image work in flight: the image requests being answered hold {in_flight} of {} image tokens (--max-image-rows-in-flight) and this request's {uncached} new images may take up to {rows}; try again in a few seconds",
+                app.image_rows.max()
             );
             let mut resp = error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", msg);
             resp.headers_mut().insert("retry-after", IMAGE_RETRY_AFTER_S.into());
@@ -1186,6 +1254,7 @@ struct Gen {
     prompt_ids: Vec<u32>,
     /// Non-empty for vision sessions: `(start, rows, hash)` spans for collision-free prefix reuse.
     img_sigs: Vec<(usize, u32, u64)>,
+    first_event: Option<EngineEvent>,
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
@@ -1220,9 +1289,12 @@ impl Gen {
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>, out_lp: &mut Vec<Value>) -> Option<Result<(Finish, Usage), String>> {
         loop {
-            let ev = match self.rx.recv().await {
+            let ev = match self.first_event.take() {
                 Some(ev) => ev,
-                None => return Some(Err("engine stream ended".into())),
+                None => match self.rx.recv().await {
+                    Some(ev) => ev,
+                    None => return Some(Err("engine stream ended".into())),
+                },
             };
             match ev {
                 EngineEvent::Tokens(t) => {
@@ -1609,6 +1681,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         prompt_text: p.prompt.clone(),
         prompt_ids: plan.ids,
         img_sigs: Vec::new(),
+        first_event: None,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1636,30 +1709,71 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     })
 }
 
-/// Encode images using the bounded inline-image LRU cache (`app.img_cache`), calling the ViT
-/// encoder only for cache misses and stitching results in prompt order.
-async fn encode_images_cached(
+/// ViT-encode a slice of image misses in bounded batches (`<= VIT_ENCODE_BATCH_SIZE`) so the
+/// sidecar's Python + CUDA transient workspace never spikes on large multi-image pastes.
+async fn encode_misses_batched(
+    app: &Arc<App>,
+    addr: &str,
+    misses: &[(usize, Option<(u64, u64, usize)>, Value)],
+    timeout: Duration,
+    max_rows_remaining: usize,
+) -> Result<Vec<(usize, u32, u64, Vec<u8>)>, String> {
+    let row_bytes = crate::vision::IMAGE_DIM * 2;
+    let mut out = Vec::with_capacity(misses.len());
+    let mut rows_so_far = 0usize;
+    for chunk in misses.chunks(VIT_ENCODE_BATCH_SIZE) {
+        let budget = max_rows_remaining.saturating_sub(rows_so_far);
+        if budget == 0 {
+            return Err(format!(
+                "at most {} image tokens per request (--max-image-rows)",
+                app.cfg.max_image_rows.min(crate::vision::MAX_TOTAL_IMAGE_ROWS)
+            ));
+        }
+        let recs: Vec<Value> = chunk.iter().map(|(_, _, v)| v.clone()).collect();
+        let enc = crate::vision::encode(addr, &recs, timeout, budget).await?;
+        let mut cache = app.img_cache.lock().unwrap();
+        let mut off = 4 + 16 * recs.len();
+        for (j, &(idx, key, _)) in chunk.iter().enumerate() {
+            let r = enc.rows[j];
+            let h = enc.hashes[j];
+            rows_so_far += r as usize;
+            let nb = r as usize * row_bytes;
+            let bytes = enc.data[off..off + nb].to_vec();
+            off += nb;
+            if let Some(k) = key {
+                cache.insert(k, r, h, bytes.clone());
+            }
+            out.push((idx, r, h, bytes));
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve `(rows, hash)` for all images in `records`: inline images already in `ImgCache::meta`
+/// return in O(1) without calling the ViT encoder or holding their bf16 tensors in RAM; only
+/// genuinely uncached images are sent to the ViT sidecar.
+async fn resolve_image_spans_meta(
     app: &Arc<App>,
     addr: &str,
     records: &[Value],
     timeout: Duration,
     max_rows: usize,
-) -> Result<(crate::vision::Encoded, usize), String> {
+) -> Result<(Vec<u32>, Vec<u64>, Vec<Option<(u64, u64, usize)>>, usize, usize, f64), String> {
     if records.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
     let max_rows = max_rows.min(crate::vision::MAX_TOTAL_IMAGE_ROWS);
     let t0 = Instant::now();
     let keys: Vec<Option<(u64, u64, usize)>> = records.iter().map(inline_image_cache_key).collect();
-    let mut slots: Vec<Option<(u32, u64, Vec<u8>)>> = vec![None; records.len()];
+    let mut meta_slots: Vec<Option<(u32, u64)>> = vec![None; records.len()];
     let mut misses: Vec<(usize, Option<(u64, u64, usize)>, Value)> = Vec::new();
     let mut hits = 0usize;
     {
         let mut cache = app.img_cache.lock().unwrap();
         for (idx, rec) in records.iter().enumerate() {
             if let Some(k) = keys[idx] {
-                if let Some(hit) = cache.get(k) {
-                    slots[idx] = Some(hit);
+                if let Some(m) = cache.get_meta(k) {
+                    meta_slots[idx] = Some(m);
                     hits += 1;
                     continue;
                 }
@@ -1667,106 +1781,121 @@ async fn encode_images_cached(
             misses.push((idx, keys[idx], rec.clone()));
         }
     }
-    let row_bytes = crate::vision::IMAGE_DIM * 2;
-    if hits == 0 {
-        // Cold path: zero extra copy of enc.data
-        let enc = crate::vision::encode(addr, records, timeout, max_rows).await?;
-        let mut cache = app.img_cache.lock().unwrap();
-        let mut off = 4 + 16 * records.len();
-        for (i, &r) in enc.rows.iter().enumerate() {
-            let nb = r as usize * row_bytes;
-            if let Some(k) = keys[i] {
-                cache.insert(k, r, enc.hashes[i], enc.data[off..off + nb].to_vec());
-            }
-            off += nb;
-        }
-        return Ok((enc, 0));
-    }
-    let cached_rows: usize = slots.iter().flatten().map(|s| s.0 as usize).sum();
+    let cached_rows: usize = meta_slots.iter().flatten().map(|s| s.0 as usize).sum();
     if cached_rows > max_rows {
         return Err(format!(
             "at most {max_rows} image tokens per request (--max-image-rows); the images and video frames of this request take {cached_rows}"
         ));
     }
+    let mut newly_encoded_rows = 0usize;
     if !misses.is_empty() {
-        let miss_recs: Vec<Value> = misses.iter().map(|(_, _, v)| v.clone()).collect();
-        let miss_enc = crate::vision::encode(addr, &miss_recs, timeout, max_rows - cached_rows).await?;
-        let mut cache = app.img_cache.lock().unwrap();
-        let mut off = 4 + 16 * misses.len();
-        for (j, (idx, key, _)) in misses.into_iter().enumerate() {
-            let r = miss_enc.rows[j];
-            let h = miss_enc.hashes[j];
-            let nb = r as usize * row_bytes;
-            let bytes = miss_enc.data[off..off + nb].to_vec();
-            off += nb;
-            if let Some(k) = key {
-                cache.insert(k, r, h, bytes.clone());
-            }
-            slots[idx] = Some((r, h, bytes));
+        let encoded = encode_misses_batched(app, addr, &misses, timeout, max_rows - cached_rows).await?;
+        for (idx, r, h, _bytes) in encoded {
+            newly_encoded_rows += r as usize;
+            meta_slots[idx] = Some((r, h));
         }
     }
     let mut rows = Vec::with_capacity(records.len());
     let mut hashes = Vec::with_capacity(records.len());
     let mut total_rows = 0usize;
-    for s in &slots {
-        let (r, h, _) = s.as_ref().unwrap();
-        rows.push(*r);
-        hashes.push(*h);
-        total_rows += *r as usize;
+    for s in meta_slots {
+        let (r, h) = s.unwrap();
+        rows.push(r);
+        hashes.push(h);
+        total_rows += r as usize;
     }
     if total_rows > max_rows {
         return Err(format!(
             "at most {max_rows} image tokens per request (--max-image-rows); the images and video frames of this request take {total_rows}"
         ));
     }
-    let table = 4 + 16 * records.len();
-    let mut data = vec![0u8; table + total_rows * row_bytes];
-    let mut off = table;
-    for s in slots {
-        let (_, _, bytes) = s.unwrap();
-        let nb = bytes.len();
-        data[off..off + nb].copy_from_slice(&bytes);
-        off += nb;
-    }
-    Ok((crate::vision::Encoded { rows, hashes, data, ms: t0.elapsed().as_secs_f64() * 1e3 }, hits))
+    Ok((rows, hashes, keys, hits, newly_encoded_rows, t0.elapsed().as_secs_f64() * 1e3))
 }
 
-/// A request with images (docs/vision.md): its images through the cached ViT encoder, the placeholders
-/// expanded into their spans, and collision-free vision prefix reuse via `SessionTable::plan_images`
-/// + `FLAG_KEEP` (exact `(start, rows, hash)` verification on both frontend and engine).
+/// Fetch raw bf16 `[sum rows][5120]` bytes strictly for `records[range]`, hitting `ImgCache` when
+/// resident and re-encoding only evicted spans in bounded `<= 16`-image ViT batches.
+async fn fetch_span_range_bytes(
+    app: &Arc<App>,
+    addr: &str,
+    records: &[Value],
+    keys: &[Option<(u64, u64, usize)>],
+    expected_rows: &[u32],
+    range: std::ops::Range<usize>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let len = range.len();
+    let mut slots: Vec<Option<Vec<u8>>> = vec![None; len];
+    let mut misses: Vec<(usize, Option<(u64, u64, usize)>, Value)> = Vec::new();
+    {
+        let mut cache = app.img_cache.lock().unwrap();
+        for (local_i, idx) in range.clone().enumerate() {
+            if let Some(k) = keys[idx] {
+                if let Some((r, _h, bytes)) = cache.get(k) {
+                    if r == expected_rows[idx] {
+                        slots[local_i] = Some(bytes);
+                        continue;
+                    }
+                }
+            }
+            misses.push((local_i, keys[idx], records[idx].clone()));
+        }
+    }
+    if !misses.is_empty() {
+        let need_rows: usize = range.clone().map(|i| expected_rows[i] as usize).sum::<usize>() + 1100;
+        let encoded = encode_misses_batched(app, addr, &misses, timeout, need_rows).await?;
+        for (local_i, _r, _h, bytes) in encoded {
+            slots[local_i] = Some(bytes);
+        }
+    }
+    let total_bytes: usize = slots.iter().map(|s| s.as_ref().unwrap().len()).sum();
+    let mut out = Vec::with_capacity(total_bytes);
+    for s in slots {
+        out.extend_from_slice(&s.unwrap());
+    }
+    Ok(out)
+}
+
+/// A request with images (docs/vision.md):
+/// - Uses `ImgCache::meta` (4,096 entries) + `FLAG_IMAGES_TAIL` so historical KV-cached images skip
+///   both ViT encoding and Unix-socket/RoCE bf16 tensor copies (`0` bytes sent for spans `<= reused`).
+/// - Self-heals transparently if the engine rolled back or evicted part of a session (`IMAGE_PREFIX_MISS:<q>`),
+///   and warms >64K-row cold image histories in bounded `<= 64,000`-row prefix chunks so Rank 0 never spikes RAM.
 async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::protocol::HelloEngine) -> Result<Gen, ApiError> {
     let bad = |msg: String| ApiError(StatusCode::BAD_REQUEST, "invalid_request_error".into(), msg);
+    let svc_err = |msg: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), msg);
     let Some(addr) = app.cfg.vision_addr.clone() else {
         return Err(bad("image, audio and video input are not supported".into()));
     };
-    // Each URL fetch can take 20 s; allow a full 100-image request to finish encoding.
-    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().saturating_sub(1) as u64);
-    let (enc, cached_imgs) = encode_images_cached(app, &addr, &p.images, image_timeout, app.cfg.max_image_rows).await.map_err(|e| {
-        if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
-    })?;
+    let image_timeout = Duration::from_secs(90 + 20 * p.images.len().min(64).saturating_sub(1) as u64);
+    let (rows, hashes, keys, cached_imgs, newly_encoded_rows, mut encoder_ms) =
+        resolve_image_spans_meta(app, &addr, &p.images, image_timeout, app.cfg.max_image_rows)
+            .await
+            .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { svc_err(e) })?;
+    if let Some(held) = &p.rows_held {
+        held.shrink_to(newly_encoded_rows);
+    }
     let raw_ids = {
         let (app2, text) = (app.clone(), p.prompt.clone());
         tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
-    let (ids, starts) = crate::vision::expand(&raw_ids, &enc.rows).map_err(bad)?;
-    let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
-    // the encoder has said what the images really take: hold that, not the estimate
-    if let Some(held) = &p.rows_held {
-        held.shrink_to(n_rows as usize);
-    }
+    let (ids, starts) = crate::vision::expand(&raw_ids, &rows).map_err(bad)?;
+    let (n_images, n_rows) = (rows.len(), rows.iter().sum::<u32>());
     let ctx = info.max_context as usize;
     if ids.len() >= ctx {
         return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
     }
     let img_sigs: Vec<(usize, u32, u64)> = starts
         .iter()
-        .zip(&enc.rows)
-        .zip(&enc.hashes)
+        .zip(&rows)
+        .zip(&hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = app.sessions.lock().unwrap().plan_images(&ids, &img_sigs);
+    let (mut plan, released) = app.sessions.lock().unwrap().plan_images(&ids, &img_sigs);
     for s in released {
         app.engine.release(s);
     }
@@ -1775,42 +1904,170 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
-    let submit = Submit {
-        req_id: 0,
-        session_id: plan.session_id,
-        base_session_id: plan.base_session_id,
-        seed: p.seed.unwrap_or(0),
-        temperature: p.temperature,
-        top_p: p.top_p,
-        top_k: p.top_k,
-        max_new_tokens: max_new,
-        flags: FLAG_KEEP
-            | crate::protocol::FLAG_IMAGES
-            | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
-            | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 },
-        n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
-        prefix_hint: plan.reused as u32,
-        stop_ids: stop_ids.clone(),
-        prompt: ids.clone(),
-        images: Some(crate::vision::payload(&starts, enc)),
-        prediction: Vec::new(),
-    };
-    let (req_id, rx) = match app.engine.submit(submit) {
-        Ok(x) => x,
-        Err(e) => {
-            app.sessions.lock().unwrap().abandon(plan.session_id);
-            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e));
+
+    let mut frontier = plan.reused;
+    let (req_id, rx, first_event) = loop {
+        let mut row_span0 = (0..n_images)
+            .find(|&i| (starts[i] + rows[i]) as usize > frontier)
+            .unwrap_or(n_images);
+
+        while rows[row_span0..].iter().map(|&r| r as usize).sum::<usize>() > crate::vision::MAX_COLD_CHUNK_ROWS
+            && row_span0 + 1 < n_images
+        {
+            let mut end_span = row_span0 + 1;
+            let mut chunk_sum = rows[row_span0] as usize;
+            while end_span + 1 < n_images
+                && chunk_sum + (rows[end_span] as usize) <= crate::vision::MAX_COLD_CHUNK_ROWS
+            {
+                chunk_sum += rows[end_span] as usize;
+                end_span += 1;
+            }
+            let last_end = (starts[end_span - 1] + rows[end_span - 1]) as usize;
+            let next_start = starts[end_span] as usize;
+            let warm_len = if next_start >= last_end + 2 {
+                last_end + 2
+            } else {
+                (last_end + 1).min(ids.len())
+            };
+            let t_fetch = Instant::now();
+            let chunk_bytes = fetch_span_range_bytes(
+                app, &addr, &p.images, &keys, &rows, row_span0..end_span, image_timeout,
+            )
+            .await
+            .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { svc_err(e) })?;
+            encoder_ms += t_fetch.elapsed().as_secs_f64() * 1e3;
+            let warm_img = crate::vision::payload_tail(
+                &starts[..end_span],
+                &rows[..end_span],
+                &hashes[..end_span],
+                row_span0,
+                &chunk_bytes,
+            );
+            drop(chunk_bytes);
+            let warm_submit = Submit {
+                req_id: 0,
+                session_id: plan.session_id,
+                base_session_id: plan.base_session_id,
+                seed: 0,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                max_new_tokens: 1,
+                flags: FLAG_KEEP | crate::protocol::FLAG_IMAGES | crate::protocol::FLAG_IMAGES_TAIL,
+                n_top_logprobs: 0,
+                prefix_hint: frontier as u32,
+                stop_ids: stop_ids.clone(),
+                prompt: ids[..warm_len].to_vec(),
+                images: Some(warm_img),
+                prediction: Vec::new(),
+            };
+            let (_wreq, mut wrx) = match app.engine.submit(warm_submit) {
+                Ok(x) => x,
+                Err(e) => {
+                    app.sessions.lock().unwrap().abandon(plan.session_id);
+                    return Err(svc_err(e));
+                }
+            };
+            let mut miss_q: Option<usize> = None;
+            while let Some(ev) = wrx.recv().await {
+                if let EngineEvent::Done(d) = ev {
+                    if d.reason == DoneReason::Error {
+                        if let Some(rest) = d.error.strip_prefix("IMAGE_PREFIX_MISS:") {
+                            miss_q = Some(rest.trim().parse::<usize>().unwrap_or(0));
+                        } else {
+                            app.sessions.lock().unwrap().abandon(plan.session_id);
+                            return Err(svc_err(if d.error.is_empty() { "engine warm error".into() } else { d.error }));
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some(eq) = miss_q {
+                frontier = eq;
+                plan.reused = eq;
+                row_span0 = (0..n_images)
+                    .find(|&i| (starts[i] + rows[i]) as usize > frontier)
+                    .unwrap_or(n_images);
+                continue;
+            }
+            plan.base_session_id = 0;
+            if next_start >= last_end + 2 {
+                frontier = last_end;
+                row_span0 = end_span;
+            } else {
+                frontier = starts[end_span - 1] as usize;
+                row_span0 = end_span - 1;
+            }
+            plan.reused = frontier;
         }
+
+        let t_fetch = Instant::now();
+        let tail_bytes = fetch_span_range_bytes(
+            app, &addr, &p.images, &keys, &rows, row_span0..n_images, image_timeout,
+        )
+        .await
+        .map_err(|e| if crate::vision::is_request_error(&e) { bad(e) } else { svc_err(e) })?;
+        encoder_ms += t_fetch.elapsed().as_secs_f64() * 1e3;
+        let tail_sent_spans = n_images - row_span0;
+        let img_payload = crate::vision::payload_tail(&starts, &rows, &hashes, row_span0, &tail_bytes);
+        drop(tail_bytes);
+
+        let submit = Submit {
+            req_id: 0,
+            session_id: plan.session_id,
+            base_session_id: plan.base_session_id,
+            seed: p.seed.unwrap_or(0),
+            temperature: p.temperature,
+            top_p: p.top_p,
+            top_k: p.top_k,
+            max_new_tokens: max_new,
+            flags: FLAG_KEEP
+                | crate::protocol::FLAG_IMAGES
+                | crate::protocol::FLAG_IMAGES_TAIL
+                | if p.seed.is_some() { FLAG_SEED } else { 0 }
+                | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+                | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
+                | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 },
+            n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
+            prefix_hint: frontier as u32,
+            stop_ids: stop_ids.clone(),
+            prompt: ids.clone(),
+            images: Some(img_payload),
+            prediction: Vec::new(),
+        };
+        let (req_id, mut rx) = match app.engine.submit(submit) {
+            Ok(x) => x,
+            Err(e) => {
+                app.sessions.lock().unwrap().abandon(plan.session_id);
+                return Err(svc_err(e));
+            }
+        };
+        let first_ev = rx.recv().await;
+        if let Some(EngineEvent::Done(ref d)) = first_ev {
+            if d.reason == DoneReason::Error {
+                if let Some(rest) = d.error.strip_prefix("IMAGE_PREFIX_MISS:") {
+                    let eq = rest.trim().parse::<usize>().unwrap_or(0);
+                    if row_span0 > 0 && eq < frontier {
+                        eprintln!(
+                            "req {req_id} image prefix miss at q={eq} (planned {frontier}); resending spans above {eq}"
+                        );
+                        frontier = eq;
+                        plan.reused = eq;
+                        continue;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "req {req_id} images: {n_images} ({n_rows} rows, {cached_imgs} meta-cached, {tail_sent_spans} sent), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
+            ids.len(),
+            plan.session_id,
+            plan.base_session_id,
+            plan.reused
+        );
+        break (req_id, rx, first_ev);
     };
-    eprintln!(
-        "req {req_id} images: {n_images} ({n_rows} rows, {cached_imgs} cached), encoder {encoder_ms:.0} ms; prompt {} ids; session {} (base {}, reused {})",
-        ids.len(),
-        plan.session_id,
-        plan.base_session_id,
-        plan.reused
-    );
+
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1819,6 +2076,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         prompt_text: p.prompt.clone(),
         prompt_ids: ids,
         img_sigs,
+        first_event,
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
@@ -1880,7 +2138,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
         Ok(p) => p,
         Err(e) => return bad_request(e),
     };
-    if let Err(refusal) = hold_image_rows(&app.cfg, &app.image_rows, &mut p) {
+    if let Err(refusal) = hold_uncached_image_rows(&app, &mut p) {
         return refusal;
     }
     // The parsed request is only read again by --dump-dir's record.
@@ -2569,10 +2827,241 @@ pub(crate) mod tests {
         cfg.vision_addr = Some("127.0.0.1:18950".into());
         let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
         let mut r = json!({"messages": [{"role": "user", "content": "hi"}]});
-        r["messages"][0]["content"] = json!(vec![image.clone(); 100]);
-        assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 100);
-        r["messages"][0]["content"] = json!(vec![image; 101]);
-        assert_eq!(prepare(&cfg, &r).err().unwrap(), "at most 100 images per request");
+        r["messages"][0]["content"] = json!(vec![image.clone(); 2048]);
+        assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 2048);
+        r["messages"][0]["content"] = json!(vec![image; 2049]);
+        assert_eq!(prepare(&cfg, &r).err().unwrap(), "at most 2048 images per request");
+    }
+
+    #[test]
+    fn cached_meta_images_do_not_consume_rows_in_flight_estimate() {
+        let mut cache = ImgCache::new();
+        let img_a = json!({"url": "data:image/png;base64,AAAA"});
+        let img_b = json!({"url": "data:image/png;base64,BBBB"});
+        let img_c = json!({"url": "data:image/png;base64,CCCC"});
+        let remote = json!({"url": "https://example.com/live.png"});
+        assert_eq!(cache.count_meta_misses(&[img_a.clone(), img_b.clone()]), 2);
+        cache.insert_meta(inline_image_cache_key(&img_a).unwrap(), 184, 0x1111);
+        cache.insert_meta(inline_image_cache_key(&img_b).unwrap(), 184, 0x2222);
+        assert_eq!(cache.count_meta_misses(&[img_a.clone(), img_b.clone()]), 0);
+        assert_eq!(cache.count_meta_misses(&[img_a, img_b, img_c, remote]), 2);
+    }
+
+    fn mini_tokenizer() -> Arc<Tokenizer> {
+        let b2u = crate::tokenizer::bytes_to_unicode();
+        let mut vocab = serde_json::Map::new();
+        for (b, c) in b2u.iter().enumerate() {
+            vocab.insert(c.to_string(), json!((b + 10) as u32));
+        }
+        let j = json!({
+            "model": { "type": "BPE", "vocab": vocab, "merges": [] },
+            "added_tokens": [
+                { "id": 0, "content": "<｜begin▁of▁sentence｜>", "special": true, "normalized": false },
+                { "id": 1, "content": "<｜end▁of▁sentence｜>", "special": true, "normalized": false },
+                { "id": 2, "content": "<｜User｜>", "special": true, "normalized": false },
+                { "id": 3, "content": "<｜Assistant｜>", "special": true, "normalized": false },
+                { "id": 4, "content": "<think>", "special": true, "normalized": false },
+                { "id": 5, "content": "</think>", "special": true, "normalized": false },
+                { "id": crate::vision::IMAGE_TOKEN_ID, "content": "<｜deepseek_image｜>", "special": true, "normalized": false },
+            ]
+        });
+        Arc::new(Tokenizer::from_json(&j.to_string()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn tail_images_and_prefix_miss_self_heal_end_to_end() {
+        use crate::protocol::{read_frame, Done, DoneReason, Frame, HelloEngine, Tokens, FLAG_IMAGES_TAIL, VERSION};
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Fake TCP ViT encoder counting total images encoded across all calls.
+        let vit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let vit_addr = vit_listener.local_addr().unwrap().to_string();
+        let encoded_images = Arc::new(AtomicUsize::new(0));
+        let enc_cnt = encoded_images.clone();
+        let vit_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = vit_listener.accept().await {
+                let mut lb = [0u8; 4];
+                if sock.read_exact(&mut lb).await.is_err() {
+                    break;
+                }
+                let mut body = vec![0u8; u32::from_le_bytes(lb) as usize];
+                sock.read_exact(&mut body).await.unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let imgs = req["images"].as_array().unwrap();
+                enc_cnt.fetch_add(imgs.len(), Ordering::Relaxed);
+                let mut meta = Vec::with_capacity(imgs.len());
+                let mut raw = Vec::new();
+                for rec in imgs {
+                    let s = rec.to_string();
+                    let h = s.bytes().fold(0xcbf29ce484222325u64, |a, b| (a ^ b as u64).wrapping_mul(1099511628211));
+                    meta.push(json!({"rows": 4, "hash": format!("{h:016x}")}));
+                    raw.extend_from_slice(&vec![0x3cu8; 4 * crate::vision::IMAGE_DIM * 2]);
+                }
+                let hdr = json!({"ok": true, "images": meta}).to_string().into_bytes();
+                sock.write_all(&(hdr.len() as u32).to_le_bytes()).await.unwrap();
+                sock.write_all(&hdr).await.unwrap();
+                sock.write_all(&(raw.len() as u64).to_le_bytes()).await.unwrap();
+                sock.write_all(&raw).await.unwrap();
+            }
+        });
+
+        // 2. Fake Unix-socket Rank-0 engine recording (row_span0, row_bytes_len) for each SUBMIT
+        //    and supporting forced session eviction (`evict_all`) to trigger IMAGE_PREFIX_MISS:0.
+        let sock_path = std::env::temp_dir().join(format!("dsfront-tail-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let unix_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let engine_sessions: Arc<Mutex<HashMap<u64, Vec<u32>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let observed_submits: Arc<Mutex<Vec<(usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sess_ref = engine_sessions.clone();
+        let sub_ref = observed_submits.clone();
+        let eng_task = tokio::spawn(async move {
+            let (stream, _) = unix_listener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            let hello = Frame::HelloEngine(HelloEngine {
+                version: VERSION,
+                max_context: 1_048_576,
+                vocab_size: 130_000,
+                eos_id: 1,
+                max_sessions: 64,
+                name: "test".into(),
+            });
+            wr.write_all(&hello.encode()).await.unwrap();
+            while let Ok(Some((ty, payload))) = read_frame(&mut rd).await {
+                if let Ok(Frame::Submit(s)) = Frame::decode(ty, &payload, |_| 0) {
+                    let spans = s.image_spans().unwrap();
+                    let part = s.images.as_ref().unwrap();
+                    assert_ne!(s.flags & FLAG_IMAGES_TAIL, 0);
+                    let span0 = u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize;
+                    let row_bytes = part.len() - (8 + 16 * spans.len());
+                    sub_ref.lock().unwrap().push((span0, row_bytes));
+
+                    let cached = {
+                        let ss = sess_ref.lock().unwrap();
+                        let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
+                        hist.map_or(0, |h| h.iter().zip(&s.prompt).take_while(|(a, b)| a == b).count())
+                            .min(s.prompt.len().saturating_sub(1))
+                    };
+                    if span0 > 0 && (spans[span0 - 1].0 + spans[span0 - 1].1) as usize > cached {
+                        let done = Frame::Done(Done {
+                            req_id: s.req_id,
+                            reason: DoneReason::Error,
+                            prompt_tokens: s.prompt.len() as u32,
+                            cached_tokens: 0,
+                            completion_tokens: 0,
+                            queue_us: 0,
+                            prefill_us: 0,
+                            decode_us: 0,
+                            error: format!("IMAGE_PREFIX_MISS:{cached}"),
+                        });
+                        wr.write_all(&done.encode()).await.unwrap();
+                        continue;
+                    }
+                    let reply_ids = vec![89u32, 85u32, 1u32]; // "OK" + EOS
+                    wr.write_all(&Frame::Tokens(Tokens { req_id: s.req_id, ids: reply_ids.clone(), logprobs: None, top: None }).encode()).await.unwrap();
+                    let mut hist = s.prompt.clone();
+                    hist.extend_from_slice(&reply_ids[..2]);
+                    sess_ref.lock().unwrap().insert(s.session_id, hist);
+                    wr.write_all(&Frame::Done(Done {
+                        req_id: s.req_id,
+                        reason: DoneReason::Stop,
+                        prompt_tokens: s.prompt.len() as u32,
+                        cached_tokens: cached as u32,
+                        completion_tokens: 3,
+                        queue_us: 1,
+                        prefill_us: 1,
+                        decode_us: 1,
+                        error: String::new(),
+                    }).encode()).await.unwrap();
+                }
+            }
+        });
+
+        let mut scfg = cfg();
+        scfg.vision_addr = Some(vit_addr);
+        let tok = mini_tokenizer();
+        let client = EngineClient::start(sock_path.clone());
+        let info = client.wait_connected(Duration::from_secs(5)).await.expect("mock engine connected");
+        let app = App::new(scfg, tok, client);
+
+        async fn run_turn(app: &Arc<App>, info: &HelloEngine, req: &Value) -> String {
+            let mut p = prepare(&app.cfg, req).unwrap();
+            hold_uncached_image_rows(app, &mut p).map_err(|_| "429").unwrap();
+            let pass = app.gate.enter(&app.engine).await.map_err(|_| "gate").unwrap();
+            let mut g = start_images(app, &p, pass, info.clone()).await.map_err(|e| e.2).unwrap();
+            let mut text = String::new();
+            loop {
+                let mut deltas = Vec::new();
+                let mut lps = Vec::new();
+                match g.next(&mut deltas, &mut lps).await {
+                    None => {
+                        for d in deltas {
+                            if let Delta::Content(s) = d {
+                                text.push_str(&s);
+                            }
+                        }
+                    }
+                    Some(res) => {
+                        let (_fin, _usage) = res.unwrap();
+                        for d in deltas {
+                            if let Delta::Content(s) = d {
+                                text.push_str(&s);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            text
+        }
+
+        let img1 = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG1"}});
+        let img2 = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG2"}});
+        let img3 = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG3"}});
+
+        // Turn 1: 2 cold images -> ViT encodes 2, engine receives row_span0=0 (8 rows of bf16).
+        let t1 = json!({"messages": [{"role": "user", "content": [img1.clone(), img2.clone(), {"type": "text", "text": "one"}]}]});
+        let ans1 = run_turn(&app, &info, &t1).await;
+        assert_eq!(encoded_images.load(Ordering::Relaxed), 2);
+
+        // Turn 2: 2 historical + 1 new image -> ViT encodes ONLY 1 (total 3), engine receives row_span0=2 (only 4 rows of bf16!).
+        let t2 = json!({"messages": [
+            {"role": "user", "content": [img1.clone(), img2.clone(), {"type": "text", "text": "one"}]},
+            {"role": "assistant", "content": ans1},
+            {"role": "user", "content": [img3.clone(), {"type": "text", "text": "two"}]},
+        ]});
+        let ans2 = run_turn(&app, &info, &t2).await;
+        assert_eq!(encoded_images.load(Ordering::Relaxed), 3);
+
+        // Turn 3: Evict all engine KV sessions! dsfront first tries row_span0=3 (0 bf16 bytes!), gets IMAGE_PREFIX_MISS:0,
+        // transparently retries with row_span0=0 from ImgCache (0 extra ViT calls!), and succeeds!
+        engine_sessions.lock().unwrap().clear();
+        let t3 = json!({"messages": [
+            {"role": "user", "content": [img1, img2, {"type": "text", "text": "one"}]},
+            {"role": "assistant", "content": ans1},
+            {"role": "user", "content": [img3, {"type": "text", "text": "two"}]},
+            {"role": "assistant", "content": ans2},
+            {"role": "user", "content": "three"},
+        ]});
+        let _ans3 = run_turn(&app, &info, &t3).await;
+        assert_eq!(encoded_images.load(Ordering::Relaxed), 3, "eviction recovery hits ImgCache without re-running ViT");
+
+        let subs = observed_submits.lock().unwrap().clone();
+        let rb = crate::vision::IMAGE_DIM * 2;
+        assert_eq!(
+            subs,
+            vec![
+                (0, 8 * rb), // Turn 1: 2 cold spans (8 rows)
+                (2, 4 * rb), // Turn 2: 2 cached spans (0 bytes) + 1 new span (4 rows)
+                (3, 0),      // Turn 3 attempt 1: 3 cached spans (0 bytes!) -> IMAGE_PREFIX_MISS:0
+                (0, 12 * rb) // Turn 3 self-healed retry: all 3 spans (12 rows) re-sent cleanly
+            ]
+        );
+
+        vit_task.abort();
+        eng_task.abort();
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]
