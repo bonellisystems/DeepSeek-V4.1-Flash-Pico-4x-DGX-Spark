@@ -117,6 +117,7 @@ struct Cmd {
   // being the prompt's; hist_hash: copy_hist_hash of the pos0 tokens below them (a rank that holds others dies)
   int32_t delta = 0;
   uint64_t hist_hash = 0;
+  int32_t guard = 0;  // fq: kCmdDecode: the exact-routing guards as of tokens[0] (Model::guard_seed)
 };
 
 // copy drafts: slot s's prediction (the client's `prediction` text as token ids; n = 0: none), kept until the next
@@ -202,7 +203,16 @@ struct BatchEntry {
   int32_t stop[kMaxStop] = {};
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
+  int32_t guard = 0;  // fq: the exact-routing guards as of `token` (Model::guard_seed), seeded when the run starts
 };
+// fq: the guards (Model::guard_seed) after token t: DSML from its first ｜DSML｜ to the end of the turn, <think> until
+// </think> (or the end of sentence)
+inline int32_t guard_step(int32_t g, int32_t t) {
+  if (t == 128825) g |= 1;
+  if (t == 128821) g |= 2;
+  else if (t == 128822 || t == 1) g &= ~2;
+  return g;
+}
 constexpr uint64_t kCtlPauseHi = 1ull << 63;
 inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi) != 0; }
 inline bool ctl_slot(const model::SampleOut& o, int slot) {

@@ -43,6 +43,16 @@ __global__ void k_route_copy(const int* ridx, const ops::StepIn* in, int L, Rout
 // DSGB10_GATE_SEP=1: a kernel that does nothing, launched without PDL between the router gate's GEMV and
 // the MoE (model.cu ffn). At 2-4 rows the gate's 48 CTAs and moe_up's grid otherwise share the SMs while the gate
 // streams its rows; with the gate ended first a tool step is 0.28 / 0.62 / 0.78 ms shorter at 2 / 3 / 4 rows.
+// fq: guard_seed's write of one unit's guard state (model.h)
+__global__ void k_guard_seed(int32_t* st, int u, int pos0, int32_t tok0, int32_t g) {
+  if (threadIdx.x != 0) return;
+  st[u] = (g & 1) ? pos0 : -1;
+  st[kMaxUnits + u] = tok0;
+  st[2 * kMaxUnits + u] = (g & 2) ? pos0 : -1;
+  st[3 * kMaxUnits + u] = tok0;
+  st[4 * kMaxUnits + u] = (g & 4) ? 1 : 0;
+}
+
 __global__ void k_gate_sep(const float* gl, int* sink) {
   if (sink && gl[blockIdx.x * kExperts + threadIdx.x] > 3.0e38f) *sink = 1;
 }
@@ -178,6 +188,27 @@ int r16_exact() {
 bool oea_solo() {
   static const bool v = getenv("DSGB10_OEA_SOLO") && atoi(getenv("DSGB10_OEA_SOLO"));
   return v;
+}
+
+// fq: DSGB10_FQ_EXACT_LAYERS=0,1,38-39: these layers' MoE routes exactly (no DSGB10_OEA re-routing, no pruning) in
+// every decode step; the rest as configured
+uint64_t fq_exact_layers() {
+  static const uint64_t m = [] {
+    uint64_t v = 0;
+    const char* e = getenv("DSGB10_FQ_EXACT_LAYERS");
+    for (const char* q = e; q && *q;) {
+      char* end;
+      long a = strtol(q, &end, 10), b = a;
+      if (end == q) break;
+      q = end;
+      if (*q == '-') b = strtol(q + 1, &end, 10), q = end;
+      for (long l = std::max(0L, a); l <= std::min(63L, b); ++l) v |= 1ull << l;
+      if (*q == ',') ++q;
+    }
+    if (v) fprintf(stderr, "model: DSGB10_FQ_EXACT_LAYERS=%s: those layers route exactly\n", e);
+    return v;
+  }();
+  return m;
 }
 
 bool unfused16() {
@@ -334,8 +365,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   ctl_h = halloc<uint64_t>(2);
   ctl_h[0] = ctl_h[1] = 0;
   samp_ctr = dalloc<uint32_t>(1);
-  dsml_state = dalloc<int32_t>(4 * kMaxUnits);
+  dsml_state = dalloc<int32_t>(5 * kMaxUnits);  // fq: [4U..5U) the exact-session flags (guard_seed), 0 = off
   CUDA_CHECK(cudaMemset(dsml_state, 0xff, (size_t)4 * kMaxUnits * sizeof(int32_t)));
+  CUDA_CHECK(cudaMemset(dsml_state + 4 * kMaxUnits, 0, (size_t)kMaxUnits * sizeof(int32_t)));
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -1185,6 +1217,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const bool wide = R > kDecodeRows;
   const int wx = wide ? wide_exact() : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
+  const bool fqx = (fq_exact_layers() >> L) & 1ull;  // fq: this layer routes exactly (no re-routing, no pruning)
+  dsk::g_fq_exact_moe = fqx;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
   // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
@@ -1255,7 +1289,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
       return std::make_pair(k0, kp);
     }();
-    if (oea.first > 0)
+    if (oea.first > 0 && !fqx)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
                            &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
@@ -1281,7 +1315,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
       return std::make_pair(k0, kp);
     }();
-    if (oea.first > 0)
+    if (oea.first > 0 && !fqx)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
                            &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
@@ -1360,6 +1394,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                     &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits);
   }
 ffn_after_moe:
+  dsk::g_fq_exact_moe = false;
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
@@ -2003,6 +2038,13 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
+void Model::guard_seed(int slot, int pos0, int32_t tok0, int32_t guard) {
+  static const bool off = getenv("DSGB10_GUARD_SEED") && atoi(getenv("DSGB10_GUARD_SEED")) == 0;  // fq: A/B only
+  if (off || !(guard & kGuardSeeded) || !d_->dsml_state || slot < 0 || slot >= d_->nslots) return;
+  const int u = std::min(std::max(d_->unit_of[slot], 0), kMaxUnits - 1);
+  k_guard_seed<<<1, 32, 0, d_->st>>>(d_->dsml_state, u, pos0, tok0, guard);
+  CUDA_CHECK(cudaGetLastError());
+}
 void Model::set_ctl(uint64_t v, uint64_t hi) {
   __atomic_store_n(d_->ctl_h + 1, hi, __ATOMIC_RELEASE);
   __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE);

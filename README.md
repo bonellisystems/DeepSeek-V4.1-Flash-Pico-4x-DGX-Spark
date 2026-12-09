@@ -75,7 +75,7 @@ cp fleet.conf.example fleet.conf
 ```
 
 Edit `fleet.conf` with your 4 hostnames, SSH targets (`RANK1_SSH`..`RANK3_SSH`), and ring IPs (`10.20.x.y`).  
-Edit `.env` to pick your profile (`PROFILE=max-speed` or `PROFILE=lossless`) and checkpoint variant (`MODEL_VARIANT=official` or `abliterated`).
+Edit `.env` to pick your profile (`PROFILE=max-speed`, `PROFILE=fast-quality` — Wave 11's max-speed speed with its quality fixes, see [docs/FAST-QUALITY.md](docs/FAST-QUALITY.md) — or `PROFILE=lossless`) and checkpoint variant (`MODEL_VARIANT=official` or `abliterated`).
 
 ### 2. Build Engine, Front End & Hairpin Tagger
 
@@ -125,6 +125,7 @@ Day-to-day controls:
 - `./status.sh` — service health, `/v1/models`, 4-node unified RAM, ConnectX-7 hardware counters.
 - `./stop.sh` (or `./stop.sh --forget` to clear kept KV sessions).
 - `PROFILE=lossless ./start.sh` — switch to strictly exact FP16/BF16 mode without editing `.env`.
+- `PROFILE=fast-quality ./start.sh` — Wave 11 max-speed's speed without its long-answer loops, broken tool calls under load or thinking runaways, and with about half of its pruning error; 1.14–1.41× Wave 12's max-speed ([docs/FAST-QUALITY.md](docs/FAST-QUALITY.md)).
 - Optional wide-ON latency tuning: `PICO_EXTRA="--setenv DSGB10_DRAFT_WIDE_ND=64:4,80:3" ./start.sh` (lifts `126u ON` to `1,443.1 tok/s` and trims `ITL p95` by `14–28 ms`).
 
 ---

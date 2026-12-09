@@ -75,7 +75,50 @@ struct Params {
   int think_mink = kTopK;
   bool dsml_guard = false;
   bool think_guard = false;
+  float fq_alpha = 1.f;       // fq: DSGB10_FQ_RENORM (common.cuh fq_renorm)
+  int fq_row0_k0 = 0;         // fq: DSGB10_FQ_ROW0_K0 (norm_router.cu fq_row_k0)
+  bool fq_sess_row0 = false;  // fq: DSGB10_FQ_SESS_ROW0=1: every session's first row, not only the call's, is spared
+                              // the singleton prune
+  int fq_adapt_k = 0;         // fq: DSGB10_FQ_OEA_ADAPT=K,T (common.cuh fq_core_lane)
+  float fq_adapt_th = 2.f;
+  int fq_think_k0 = 0;        // fq: DSGB10_FQ_THINK_K0 (norm_router.cu fq_row_k0): <think> rows re-routed past their top K
 };
+
+// fq: row r inside <think> (the think guard's test, as build_union's)
+__device__ __forceinline__ bool fq_row_think(const Params& a, int r) {
+  if (!a.think_guard || !a.dsml_tokens || !a.dsml_pos_in || !a.dsml_slot_in || !a.dsml_state || a.dsml_max_units <= 0) return false;
+  const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + (1 << 20));
+  const int gr = a.oea_row0 + r;
+  if (gr >= live_end) return false;
+  int r0 = gr;
+  if (a.dsml_sess_in) {
+    const int my_sess = a.dsml_sess_in[gr];
+    while (r0 > 0 && a.dsml_sess_in[r0 - 1] == my_sess) --r0;
+  } else {
+    r0 = 0;
+  }
+  const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
+  const int tp = a.dsml_state[2 * a.dsml_max_units + u];
+  bool th = (tp >= 0 && tp == a.dsml_pos_in[r0] && a.dsml_state[3 * a.dsml_max_units + u] == a.dsml_tokens[r0]);
+  for (int j = r0; j <= gr; ++j) {
+    const int tj = a.dsml_tokens[j];
+    if (tj == 128821) th = true;
+    else if (tj == 128822 || tj == 1) th = false;
+  }
+  return th;
+}
+
+// fq: row r's top-k0 for the core (DSGB10_FQ_ROW0_K0: more for a session's first row; DSGB10_FQ_THINK_K0: for a
+// <think> row)
+__device__ __forceinline__ int fq_k0_of(const Params& a, int r, bool think = false) {
+  int k = a.oea_k0;
+  if (a.fq_row0_k0 > k) {
+    const int gr = a.oea_row0 + r;
+    if (gr == 0 || (a.oea_sess && a.oea_sess[gr - 1] != a.oea_sess[gr])) k = a.fq_row0_k0;
+  }
+  if (think && a.fq_think_k0 > k) k = a.fq_think_k0;
+  return k;
+}
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
 template <int RB>
@@ -110,13 +153,15 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       int id;
       float w;
       router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
-      if ((tid & 31) < a.oea_k0) atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
+      if (fq_core_lane(tid & 31, fq_k0_of(a, r, a.fq_think_k0 > 0 && fq_row_think(a, r)), w, a.fq_adapt_k, a.fq_adapt_th))
+        atomicOr(&U.cmask[id >> 5], 1u << (id & 31));
     }
     __syncthreads();
   }
   if (a.logits)
     for (int r = tid >> 5; r < M; r += blockDim.x >> 5) {
       bool row_exact_route = false;
+      bool row_think_oea = false;  // fq: a <think> row re-routed past its top DSGB10_FQ_THINK_K0
       if (oea && (a.dsml_guard || a.think_guard) && a.dsml_tokens && a.dsml_pos_in && a.dsml_slot_in && a.dsml_state && a.dsml_max_units > 0) {
         const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
         const int gr = a.oea_row0 + r;
@@ -129,7 +174,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
             r0 = 0;
           }
           const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
-          if (a.dsml_guard) {
+          if (a.dsml_state[4 * a.dsml_max_units + u] == 1) row_exact_route = true;  // fq: an exact session
+          if (a.dsml_guard && !row_exact_route) {
             const int dp = a.dsml_state[u];
             if (dp >= 0 && dp == a.dsml_pos_in[r0] && a.dsml_state[a.dsml_max_units + u] == a.dsml_tokens[r0]) {
               row_exact_route = true;
@@ -147,13 +193,16 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
               if (tj == 128821) th = true;
               else if (tj == 128822 || tj == 1) th = false;
             }
-            if (th) row_exact_route = true;
+            if (th) {
+              if (a.fq_think_k0 > 0) row_think_oea = true;
+              else row_exact_route = true;
+            }
           }
         }
       }
       int id;
       float w;
-      if (oea && !row_exact_route) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, a.oea_k0, a.oea_kp, id, w);
+      if (oea && !row_exact_route) router_row_oea(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, U.cmask, fq_k0_of(a, r, row_think_oea), a.oea_kp, id, w, a.fq_alpha);
       else router_row(a.logits + (size_t)r * a.E, a.bias, a.E, a.route_scale, id, w);
       if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
     }
@@ -174,6 +223,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
     for (int r = tid; r < M; r += blockDim.x) {
       bool row_dsml = false;
       bool row_think = false;
+      bool row_x = false;  // fq: an exact session's row (Model::guard_seed): no pruning
       if ((a.dsml_guard || a.think_guard) && a.dsml_tokens && a.dsml_pos_in && a.dsml_slot_in && a.dsml_state && a.dsml_max_units > 0) {
         const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
         const int gr = a.oea_row0 + r;
@@ -186,6 +236,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
             r0 = 0;
           }
           const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
+          row_x = a.dsml_state[4 * a.dsml_max_units + u] == 1;
           if (a.dsml_guard) {
             const int dp = a.dsml_state[u];
             if (dp >= 0 && dp == a.dsml_pos_in[r0] && a.dsml_state[a.dsml_max_units + u] == a.dsml_tokens[r0]) {
@@ -209,7 +260,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
           }
         }
       }
-      if ((row_think && a.think_mink >= kTopK) || (row_dsml && a.dsml_mink >= kTopK)) continue;
+      if (row_x || (row_think && a.think_mink >= kTopK) || (row_dsml && a.dsml_mink >= kTopK)) continue;
       float ws[kTopK];
       int eids[kTopK], ord[kTopK];
       float sum_all = 0.f;
@@ -227,7 +278,12 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       }
       const float thr = a.prune_tau * sum_all;
       const float sthr = a.sing_tau * sum_all;
-      const bool row_sing = !row_dsml && use_sing && (r >= 1 || a.sing_row0 != 0);
+      bool sess_first = false;  // fq: the first row of its session
+      if (a.fq_sess_row0 && a.dsml_sess_in) {
+        const int gr = a.oea_row0 + r;
+        sess_first = gr == 0 || a.dsml_sess_in[gr - 1] != a.dsml_sess_in[gr];
+      }
+      const bool row_sing = !row_dsml && use_sing && (r >= 1 || a.sing_row0 != 0) && !sess_first;
       const int eff_mink = row_dsml ? a.dsml_mink : (row_think ? max(a.prune_mink, a.think_mink) : a.prune_mink);
       const int eff_smink = row_think ? max(a.sing_mink, a.think_mink) : a.sing_mink;
       float sum_kept = 0.f;
@@ -245,7 +301,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
         if (drop) ws[k] = 0.f;
         else sum_kept += ws[k];
       }
-      const float renorm = sum_kept > 0.f ? (sum_all / sum_kept) : 1.f;
+      const float renorm = sum_kept > 0.f ? fq_renorm(sum_all / sum_kept, a.fq_alpha) : 1.f;
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) U.sel_w[r * kTopK + k] = ws[k] * renorm;
     }
@@ -2158,6 +2214,8 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
   else launch_pdl(k_moe_down_rg<false>, dim3(kDim / 16 / 4), dim3(256), 0, st, true, p);
 }
 
+bool g_fq_exact_moe = false;
+
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out,
                 float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0, const int32_t* dsml_tokens,
@@ -2218,6 +2276,23 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   }();
   p.prune_tau = prune.tau, p.prune_mink = prune.mink;
   p.sing_tau = prune.sing_tau, p.sing_mink = prune.sing_mink, p.sing_row0 = prune.sing_row0;
+  static const float fq_alpha = getenv("DSGB10_FQ_RENORM") ? (float)atof(getenv("DSGB10_FQ_RENORM")) : 1.f;
+  static const int fq_k0r = getenv("DSGB10_FQ_ROW0_K0") ? std::min(std::max(atoi(getenv("DSGB10_FQ_ROW0_K0")), 0), kTopK - 1) : 0;
+  static const bool fq_sr0 = getenv("DSGB10_FQ_SESS_ROW0") && atoi(getenv("DSGB10_FQ_SESS_ROW0"));
+  static const int fq_k0t = getenv("DSGB10_FQ_THINK_K0") ? std::min(std::max(atoi(getenv("DSGB10_FQ_THINK_K0")), 0), kTopK - 1) : 0;
+  p.fq_alpha = fq_alpha, p.fq_row0_k0 = fq_k0r, p.fq_sess_row0 = fq_sr0, p.fq_think_k0 = fq_k0t;
+  static const std::pair<int, float> fq_adapt = [] {
+    int k = 0;
+    float t = 2.f;
+    if (const char* e = getenv("DSGB10_FQ_OEA_ADAPT")) sscanf(e, "%d,%f", &k, &t);
+    if (k > 0) fprintf(stderr, "moe: DSGB10_FQ_OEA_ADAPT: ranks up to %d join the core at %g of the top weight\n", k, t);
+    return std::make_pair(k < 0 ? 0 : k > kTopK ? kTopK : k, t);
+  }();
+  p.fq_adapt_k = fq_adapt.first, p.fq_adapt_th = fq_adapt.second;
+  if (g_fq_exact_moe) {  // fq: a layer routed exactly (DSGB10_FQ_EXACT_LAYERS, model.cu)
+    p.oea_k0 = 0, p.oea_min = 1 << 30;
+    p.prune_tau = 0.f, p.prune_mink = kTopK, p.sing_tau = 0.f, p.sing_mink = kTopK;
+  }
   if ((dsml_exact || think_exact) && dsml_tokens && dsml_state) {
     p.dsml_tokens = dsml_tokens;
     p.dsml_pos_in = dsml_pos_in;
