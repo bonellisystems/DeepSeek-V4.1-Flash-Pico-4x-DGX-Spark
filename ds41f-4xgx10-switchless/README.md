@@ -253,8 +253,9 @@ there, else the top-level one, else `reasoning`'s; an effort inside `chat_templa
 not switch thinking on. A request that sends only fields and values the server took before these
 changes is answered as before (same mode, same effort), with one exception: a request that carried both
 an on-switch and an off-switch now always gets the off-switch. Sampling defaults to
-temperature 1.0 and top-p 0.95 (0 is greedy; `top_k` and `seed` are taken), `max_tokens` to its cap,
-32,768. With no session id, a request that extends an earlier one's messages resumes from its state;
+temperature 1.0 and top-p 0.95 (0 is greedy; `top_k` and `seed` are taken), `max_tokens` to the context window.
+`--max-tokens N` sets a cap on it (and the default) instead; a request that asks for more is lowered to N, which is logged as a
+`warning` line and answered with `x-max-tokens-requested` and `x-max-tokens-effective` headers. With no session id, a request that extends an earlier one's messages resumes from its state;
 `usage.prompt_tokens_details.cached_tokens` counts the prompt tokens reused. For pi (0.84.3 here), put
 [bench/piturn/models.json](bench/piturn/models.json)'s `dsgb10` provider in `~/.pi/agent/models.json`
 with the service's `baseUrl` and the served name as its model's `id`, then run
