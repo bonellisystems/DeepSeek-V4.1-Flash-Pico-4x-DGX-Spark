@@ -178,6 +178,8 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    /// TensorFold-named Prometheus counters (metrics.rs)
+    pub metrics: crate::metrics::Metrics,
 }
 
 impl App {
@@ -195,6 +197,7 @@ impl App {
             sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
             think_end_id,
             counter: AtomicU64::new(0),
+            metrics: crate::metrics::Metrics::new(),
         })
     }
 
@@ -238,6 +241,7 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
     let routes = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat))
@@ -355,6 +359,15 @@ fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     } else {
         Err(error(StatusCode::UNAUTHORIZED, "authentication_error", "invalid API key"))
     }
+}
+
+/// Prometheus text, TensorFold series names (metrics.rs). Same key as /v1/models.
+async fn metrics(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(r) = check_auth(&app, &headers) {
+        return r;
+    }
+    let (running, waiting) = app.gate.counts();
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4; charset=utf-8")], app.metrics.render(running, waiting)).into_response()
 }
 
 async fn health(State(app): State<Arc<App>>) -> Response {
@@ -1213,6 +1226,10 @@ struct Gen {
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+    /// tokens the engine sent so far (counted into /metrics as they arrive)
+    produced: u64,
+    /// the finish was recorded in /metrics (else Drop records an abandon)
+    metered: bool,
 }
 
 impl Gen {
@@ -1227,6 +1244,8 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
+                    self.produced += t.ids.len() as u64;
+                    self.app.metrics.tokens(t.ids.len() as u64);
                     let k_top = self.n_top_logprobs as usize;
                     for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
@@ -1447,6 +1466,9 @@ impl Gen {
                     };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    self.app.metrics.finish(self.produced, usage.prompt as u64, usage.cached as u64,
+                        self.first_token.map(|t| (t - self.t0).as_secs_f64()), total);
+                    self.metered = true;
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -1491,6 +1513,9 @@ impl Gen {
 
 impl Drop for Gen {
     fn drop(&mut self) {
+        if !self.metered {
+            self.app.metrics.abandon(self.produced);
+        }
         if !self.done {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
@@ -1633,6 +1658,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         done: false,
         t0: Instant::now(),
         first_token: None,
+        produced: 0,
+        metered: false,
     })
 }
 
@@ -1843,6 +1870,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         done: false,
         t0: Instant::now(),
         first_token: None,
+        produced: 0,
+        metered: false,
     })
 }
 
