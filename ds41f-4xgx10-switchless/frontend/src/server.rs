@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill};
+use crate::encoding::{api_tool_name, encode_messages_prompt, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -409,6 +409,9 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    /// 1214's encoding: the byte spans of the prompt's control tokens (Tokenizer::encode_controlled);
+    /// None: every added token in the prompt is one (V4.1, 1017)
+    pub prompt_spans: Option<Vec<(usize, usize)>>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub tool_prefill: ToolPrefill,
@@ -729,10 +732,22 @@ fn append_system_note(messages: &mut Vec<Value>, note: &str) {
     }
 }
 
+/// Append a tool_choice prefill (the start of a DSML block the template would write) to the prompt:
+/// its `｜DSML｜` markers are control tokens, as in render_tool_calls; the tool name is text.
+fn push_prefill(prompt: &mut String, spans: &mut Option<Vec<(usize, usize)>>, prefill: &str) {
+    let off = prompt.len();
+    if let Some(sp) = spans {
+        // the name comes after the last marker, so a DSML spelled in it is not one
+        let name_at = prefill.find(" name=\"").unwrap_or(prefill.len());
+        sp.extend(prefill.match_indices(crate::encoding::DSML).filter(|(a, _)| *a < name_at).map(|(a, m)| (off + a, off + a + m.len())));
+    }
+    prompt.push_str(prefill);
+}
+
 /// The encoded name of a normalized tool payload (matching encoding.rs 1017 `namespace::name` rules).
 fn normalized_tool_name(tool: &Value, enc: Encoding) -> String {
     let bare = tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
-    if enc == Encoding::V41_1017 && !bare.contains("::") {
+    if enc.v1017_rules() && !bare.contains("::") {
         let ns = match tool.get("namespace") {
             Some(Value::String(s)) => Some(s.as_str()),
             Some(Value::Object(o)) => o.get("name").and_then(Value::as_str),
@@ -906,17 +921,19 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (mut prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (encoded, images) = encode_messages_prompt(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let mut prompt = encoded.text;
+    let mut prompt_spans = cfg.encoding.control_spans().then_some(encoded.spans);
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
     // In Chat mode, prefill the DSML opening for forced tool_choice so compliance is deterministic.
     let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
         if let Some(name) = forced_name {
-            prompt.push_str(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
+            push_prefill(&mut prompt, &mut prompt_spans, &format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
             ToolPrefill::Invoke(name)
         } else if force_required {
-            prompt.push_str("\n\n<｜DSML｜ calls>\n");
+            push_prefill(&mut prompt, &mut prompt_spans, "\n\n<｜DSML｜ calls>\n");
             ToolPrefill::Calls
         } else {
             ToolPrefill::None
@@ -1016,6 +1033,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     }
     Ok(Prepared {
         prompt,
+        prompt_spans,
         mode,
         tools: !tools.is_empty(),
         tool_prefill,
@@ -1518,6 +1536,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let spans = p.prompt_spans.clone();
         let parts = p.prediction.clone();
         let p_loop = p.loop_mode;
         tokio::task::spawn_blocking(move || {
@@ -1535,9 +1554,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
             let (plan, released) = if p_loop {
-                t.plan_fresh(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_fresh_controlled(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads)
             } else {
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_controlled(&text, spans.as_deref(), &app2.tok, app2.cfg.tokenize_threads)
             };
             (plan, released, pred)
         })
@@ -1745,10 +1764,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let raw_ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, text, spans) = (app.clone(), p.prompt.clone(), p.prompt_spans.clone());
+        tokio::task::spawn_blocking(move || match spans {
+            None => Ok(app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads)),
+            Some(sp) => app2.tok.encode_controlled(&text, &sp, app2.cfg.tokenize_threads),
+        })
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e))?
     };
     let (ids, starts) = crate::vision::expand(&raw_ids, &enc.rows).map_err(bad)?;
     let (n_images, n_rows, encoder_ms) = (enc.rows.len(), enc.rows.iter().sum::<u32>(), enc.ms);
@@ -2191,7 +2214,7 @@ pub(crate) mod tests {
         assert_eq!(effort_budget(Some(&json!("minimal")), 75).unwrap(), 1);
         assert_eq!(effort_budget(Some(&json!("ultra")), 75).unwrap(), 95);
         // through a request, at the top level and through the aliases, in the prompt the model sees
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let cfg = ServerConfig { encoding, ..cfg() };
             for (v, want) in [(json!("low"), 50), (json!("medium"), 75), (json!("xhigh"), 75), (json!(40), 40), (json!("40"), 40), (json!(0.3), 30)] {
                 for field in ["top", "template", "reasoning"] {
@@ -2220,7 +2243,7 @@ pub(crate) mod tests {
 
     #[test]
     fn thinking_is_off_unless_asked() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             // the server default: a request with no thinking field is answered in chat mode
             let cfg = ServerConfig { encoding, ..cfg() };
             let p = prepare(&cfg, &request()).unwrap();
@@ -2244,7 +2267,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_thinking_and_named_efforts() {
-        for encoding in [Encoding::V41, Encoding::V41_1017] {
+        for encoding in [Encoding::V41, Encoding::V41_1017, Encoding::V41_1214] {
             let mut cfg = cfg_thinking();
             cfg.encoding = encoding;
             let p = prepare(&cfg, &request()).unwrap();
@@ -2687,6 +2710,46 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    /// 1214: the prepared prompt carries its control spans (the template's markers, the tool_choice
+    /// prefill's DSML), and namespaced parallel calls come back split; V4.1 and 1017 carry none.
+    #[test]
+    fn prepare_1214_control_spans() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "get_weather", "description": "｜DSML｜ <think>", "parameters": {"type": "object"}}},
+            {"type": "function", "namespace": "web", "function": {"name": "search", "parameters": {"type": "object"}}},
+        ]);
+        let req = json!({"messages": [{"role": "user", "content": "Explain <think> and <｜User｜>"}], "tools": tools, "tool_choice": "required"});
+        let mut c = cfg();
+        for e in [Encoding::V41, Encoding::V41_1017] {
+            c.encoding = e;
+            assert!(prepare(&c, &req).unwrap().prompt_spans.is_none());
+        }
+        c.encoding = Encoding::V41_1214;
+        let p = prepare(&c, &req).unwrap();
+        let spans = p.prompt_spans.clone().unwrap();
+        let toks: Vec<&str> = spans.iter().map(|&(a, e)| &p.prompt[a..e]).collect();
+        assert_eq!(p.prompt, prepare(&ServerConfig { encoding: Encoding::V41_1017, ..cfg() }, &req).unwrap().prompt);
+        assert_eq!(toks.iter().filter(|t| **t == "<｜User｜>").count(), 1, "the user's own spelling is text");
+        // the prefill `\n\n<｜DSML｜ calls>\n` ends the prompt with a control DSML
+        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n"));
+        let last = *spans.last().unwrap();
+        assert_eq!(&p.prompt[last.0..last.1], "｜DSML｜");
+        assert_eq!(last.1 + " calls>\n".len(), p.prompt.len());
+        assert!(p.prompt.contains("web::search"));
+        // a named prefill: both markers before the name are control tokens, the name is text
+        let p = prepare(&c, &json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools,
+                                     "tool_choice": {"type": "function", "function": {"name": "search"}}})).unwrap();
+        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"web::search\">\n"));
+        let sp = p.prompt_spans.unwrap();
+        let tail: Vec<&str> = sp[sp.len() - 2..].iter().map(|&(a, e)| &p.prompt[a..e]).collect();
+        assert_eq!(tail, ["｜DSML｜", "｜DSML｜"]);
+        // the API shape of a namespaced call
+        let call = tool_call_json(Encoding::V41_1214, Some(1), "ab".into(), "web::search", "{}".into());
+        assert_eq!(call["function"]["name"], "search");
+        assert_eq!(call["namespace"], "web");
+        assert_eq!(call["index"], 1);
     }
 
     #[test]

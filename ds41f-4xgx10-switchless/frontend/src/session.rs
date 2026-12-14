@@ -89,6 +89,22 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
+/// The ids of `text[cut..]`: with control spans (1214), those at or after the cut, shifted; a cut is
+/// always at a span edge, so none straddles it. Spans the tokenizer does not define (it cannot be the
+/// model's own) fall back to the plain encoding of the whole rest.
+fn encode_rest(text: &str, cut: usize, controls: Option<&[(usize, usize)]>, tok: &Tokenizer, threads: usize) -> Vec<u32> {
+    match controls {
+        None => tok.encode_parallel(&text[cut..], threads),
+        Some(c) => {
+            let spans: Vec<(usize, usize)> = c.iter().filter(|&&(a, _)| a >= cut).map(|&(a, e)| (a - cut, e - cut)).collect();
+            tok.encode_controlled(&text[cut..], &spans, threads).unwrap_or_else(|e| {
+                eprintln!("encode_controlled: {e}; encoding the prompt with every added token instead");
+                tok.encode_parallel(&text[cut..], threads)
+            })
+        }
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -270,6 +286,13 @@ impl SessionTable {
     /// Choose the session and the token ids for a prompt. The chosen session is busy until
     /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_controlled(text, None, tok, threads)
+    }
+
+    /// `plan` for a prompt whose control tokens are `controls` (1214's encoding, byte spans in order):
+    /// the cut is at an edge of one of them, and the rest is tokenised with
+    /// `Tokenizer::encode_controlled`. With None, every added token in the text is one (`plan`).
+    pub fn plan_controlled(&mut self, text: &str, controls: Option<&[(usize, usize)]>, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
@@ -292,7 +315,11 @@ impl SessionTable {
                 // The last cut point within the shared text that is a token boundary of the session
                 // and an edge of an added token in the new text.
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
+                let edges = match controls {
+                    Some(c) => c.to_vec(),
+                    None => tok.added_spans(text),
+                };
+                for (a, e) in edges {
                     if a > shared {
                         break;
                     }
@@ -314,7 +341,7 @@ impl SessionTable {
                 (plan, cut.0)
             }
         };
-        plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
+        plan.ids.extend(encode_rest(text, cut, controls, tok, threads));
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
@@ -342,9 +369,14 @@ impl SessionTable {
 
     /// Allocate an isolated fresh session with no prefix reuse (for opt-in d=2 loop requests).
     pub fn plan_fresh(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_fresh_controlled(text, None, tok, threads)
+    }
+
+    /// `plan_fresh` for a prompt with control-token spans (see `plan_controlled`).
+    pub fn plan_fresh_controlled(&mut self, text: &str, controls: Option<&[(usize, usize)]>, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let sid = self.new_id();
-        let ids = tok.encode_parallel(text, threads);
+        let ids = encode_rest(text, 0, controls, tok, threads);
         let clock = self.clock;
         self.sessions.insert(sid, Session {
             text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, prompt_ids_len: 0,

@@ -2,7 +2,8 @@
 //! (reporting cached_tokens from the longest common prefix), and streams scripted text.
 //!
 //! Script, from the decoded prompt: reasoning if the prompt ends in `<think>`; then, for the last
-//! user turn, `MOCK_TOOL <name> <json args>` → that tool call (if tools are in the prompt),
+//! user turn, `MOCK_TOOL <name> <json args>` → that tool call (if tools are in the prompt; several
+//! of them → parallel calls in one block),
 //! `MOCK_LOOP` → a repeating sentence, `MOCK_LONG <n>` → n numbered filler words, a tool result → a reply
 //! quoting it, anything else → a reply quoting the user.
 
@@ -247,11 +248,18 @@ fn script(prompt: &str) -> Script {
     if let Some(r) = tool_result {
         text.push_str(&format!("The tool returned: {}", snippet(r, 200)));
     } else if let (Some(p), true) = (last_user.find("MOCK_TOOL "), has_tools) {
-        let rest = &last_user[p + "MOCK_TOOL ".len()..];
-        let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
-        let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
-        text.push_str("Calling the tool.");
-        text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        // one call per `MOCK_TOOL <name> <json>`, all in one block (parallel calls)
+        let calls: Vec<(Value, Value)> = last_user[p..]
+            .split("MOCK_TOOL ")
+            .filter(|c| !c.trim().is_empty())
+            .map(|rest| {
+                let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
+                let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
+                (Value::String(name.trim().to_string()), args)
+            })
+            .collect();
+        text.push_str(if calls.len() > 1 { "Calling the tools." } else { "Calling the tool." });
+        text.push_str(&render_tool_calls(&calls));
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;

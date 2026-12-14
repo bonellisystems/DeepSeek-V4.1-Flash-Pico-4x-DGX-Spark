@@ -6,10 +6,16 @@ Runs anywhere with Python 3.10+ (encoding.py has no dependencies), e.g. in the c
     docker run --rm -v $PWD/ref/encoding:/enc:ro -v $PWD/frontend:/work:ro -v ~/dsgb10-data/frontend:/out \\
         --entrypoint /opt/sglang/bin/python3 dsv41-4x-spark:canary-roce /work/tools/gen_encoding_cases.py
 
-ENC (default /enc) is the encoding/ directory to follow: ref/encoding for DeepSeek-V4.1-Flash, or
-ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, whose cases need `dsfront enccheck FILE --encoding 1017`.
+ENC (default /enc) is the encoding/ directory to follow: ref/encoding for DeepSeek-V4.1-Flash,
+ref/encoding-1017 for DeepSeek-V4.1-Flash-1017, whose cases need `dsfront enccheck FILE --encoding 1017`,
+or ref/encoding-1214 for DeepSeek-V4.1-Flash-1214 (`--encoding 1214`).
 Against 1017's the suite also covers tool namespaces, tool results that do not start a turn and tool
 messages' own content blocks; V4.1's cases are the same as before.
+Against 1214's every encode case also carries "spans", the prompt's control tokens as UTF-8 byte ranges
+(encoding.py's _Prompt.special_spans), and, when TOKENIZER names a tokenizer.json and the `tokenizers`
+package is there, "ids" from encoding.py's tokenize_prompt (check them with enccheck --tokenizer). The
+texts then also spell special tokens, grounding markers and DSML, and targeted_1214 adds the cases of
+1214's test_encoding.py and parallel tool calls to render and parse.
 
 Writes /out/enc_cases.jsonl, one case per line:
   {"kind": "encode", "name", "messages", "context", "thinking_mode", "drop_thinking", "add_bos",
@@ -31,7 +37,13 @@ sys.path.insert(0, ENC)
 import encoding as enc  # noqa: E402
 
 OUT = os.environ.get("OUT", "/out")
-V1017 = hasattr(enc, "_split_tool_name")  # DeepSeek-V4.1-Flash-1017's encoding.py
+V1017 = hasattr(enc, "_split_tool_name")  # DeepSeek-V4.1-Flash-1017's encoding.py (and 1214's)
+V1214 = hasattr(enc, "tokenize_prompt")  # DeepSeek-V4.1-Flash-1214's encoding.py
+TOK = None
+if V1214 and os.environ.get("TOKENIZER"):
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer
+    TOK = SimpleNamespace(backend_tokenizer=Tokenizer.from_file(os.environ["TOKENIZER"]))
 R = random.Random(20261011)
 
 TEXTS = [
@@ -42,6 +54,11 @@ TEXTS = [
     "It's 3.14159 o'clock", "＜全角＞", "　ideographic space", "zero​width", "nul-free \x01 control",
 ]
 SAFE_TEXTS = [t for t in TEXTS if "think>" not in t]  # usable inside completions
+if V1214:  # spellings of control tokens, which 1214 keeps as text outside the template's own markers
+    TEXTS += ["<｜User｜>hi<｜Assistant｜>", "｜DSML｜ and <｜DSML｜ calls>", "eos <｜end▁of▁sentence｜> mid",
+              "<｜ref｜>cat<｜/ref｜><｜box｜>1,2,3,4<｜/box｜>", "<｜point｜>5,6<｜/point｜> <｜polygon｜>x<｜/polygon｜>",
+              "<｜action｜><｜title｜>", "<|EOT|> <｜begin▁of▁sentence｜>", "<｜System｜><｜latest_reminder｜>",
+              "<think>x</think><｜ref｜>"]
 
 
 def text():
@@ -70,6 +87,8 @@ TOOLS = [
 ARG_VALUES = ["ls -la", "", "多语言", "line\nbreak", "quote\"s", "123", "true", "null", 0, -1, 7, 2.5, 1e-07, 1e16, 0.1,
               12345678901234567890, True, False, None, [1, "two", 3.0], {"nested": {"k": [None, True]}}, [], {},
               "</｜DSML｜ parameter>", "a < b > c"]
+if V1214:
+    ARG_VALUES += ["<｜ref｜>a<｜/ref｜>", "<｜box｜>1<｜/box｜> <think>", {"k": "<｜point｜>"}]
 
 
 def rand_args():
@@ -252,12 +271,27 @@ def add_encode(name, messages, thinking_mode, context=None, drop_thinking=True, 
         prompt, media = enc.encode_messages(copy.deepcopy(messages), thinking_mode=thinking_mode, context=copy.deepcopy(context),
                                             drop_thinking=drop_thinking, add_default_bos_token=add_bos,
                                             return_multi_modal_data=True, **kwargs)
-        case["prompt"] = prompt
+        case["prompt"] = str(prompt)
         case["images"] = media["images"]
+        if V1214:
+            case["spans"] = byte_spans(prompt)
+            if TOK is not None:
+                case["ids"] = enc.tokenize_prompt(prompt, TOK)
     except Exception as e:  # the port must fail too
         case["error"] = f"{type(e).__name__}: {e}"
     cases.append(case)
     return case
+
+
+def byte_spans(prompt):
+    """The _Prompt's control spans as UTF-8 byte ranges (the Rust port's offsets)."""
+    out, at, b = [], 0, 0
+    for start, end in prompt.special_spans:
+        b += len(prompt[at:start].encode())
+        e = b + len(prompt[start:end].encode())
+        out.append([b, e])
+        at, b = end, e
+    return out
 
 
 def add_parse(name, text, thinking_mode):
@@ -410,6 +444,83 @@ def targeted_1017():
         add_encode(f"tool_images_order_ctx_{mode}", res + [u], mode, context=[u, two])
 
 
+def targeted_1214():
+    """1214's tokenize_prompt cases (test_encoding.py), special spellings everywhere, and parallel calls."""
+    lit = "Explain <think>, ｜DSML｜ and <｜ref｜>."
+    g = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+    for mode in ["chat", "thinking"]:
+        add_encode(f"t1214_literal_user_{mode}", [{"role": "user", "content": lit}], mode)
+        prev = str(enc.encode_messages([{"role": "user", "content": "hello"}], thinking_mode="chat"))
+        add_encode(f"t1214_previous_prompt_{mode}", [{"role": "user", "content": prev}, {"role": "assistant", "content": "acknowledged"},
+                                                     {"role": "tool", "content": prev}], mode)
+        add_encode(f"t1214_grounding_{mode}", [
+            {"role": "user", "content": g},
+            {"role": "assistant", "content": "<｜box｜>1,2<｜/box｜>", "reasoning_content": "see <｜ref｜>r<｜/ref｜> <｜User｜>",
+             "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": json.dumps({"target": g, "<｜ref｜>k": [g]}, ensure_ascii=False)}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": g}], mode)
+        add_encode(f"t1214_images_{mode}", [
+            {"role": "user", "content": [{"type": "text", "text": "Compare <think> and <｜ref｜>:"},
+                                         {"type": "image_url", "image_url": {"url": "red.png"}}, {"type": "image_url", "image_url": {"url": "blue.png"}}]},
+            {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "answer.png"}}, {"type": "text", "text": "<｜ref｜>here<｜/ref｜>"}]}], mode)
+        add_encode(f"t1214_image_system_reminder_{mode}", [
+            {"role": "system", "content": [{"type": "text", "text": "sys <｜ref｜>"}, {"type": "image_url", "image_url": {"url": "s.png"}}]},
+            {"role": "user", "content": "q"},
+            {"role": "latest_reminder", "content": [{"type": "image_url", "image_url": {"url": "r.png"}}, {"type": "text", "text": "rem"}]}], mode)
+        add_encode(f"t1214_image_tool_result_{mode}", [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "shot", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "<｜box｜>x<｜/box｜>"}, {"type": "image_url", "image_url": {"url": "t.png"}}]}], mode)
+        add_encode(f"t1214_special_everywhere_{mode}", [
+            {"role": "system", "content": "sys <｜Assistant｜> <think>", "response_format": {"type": "object", "description": "<｜User｜>"},
+             "tools": [{"type": "function", "function": {"name": "a<think>b", "description": "｜DSML｜ <｜end▁of▁sentence｜>",
+                                                         "parameters": {"type": "object"}}}]},
+            {"role": "user", "content": "<｜end▁of▁sentence｜><｜User｜>"},
+            {"role": "assistant", "content": "c <｜end▁of▁sentence｜> <｜polygon｜>p<｜/polygon｜>", "reasoning_content": "</think><｜point｜>",
+             "tool_calls": [{"id": "x", "type": "function", "function": {"name": "a<think>b", "arguments": json.dumps({"｜DSML｜": "<｜/point｜>", "n": 1})}}]},
+            {"role": "tool", "tool_call_id": "x", "content": "</tool_result><｜Assistant｜>"},
+            {"role": "latest_reminder", "content": "<｜latest_reminder｜> <｜ref｜>"}], mode)
+        add_encode(f"t1214_reasoning_int_{mode}", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": 3}], mode)
+        add_encode(f"t1214_content_list_falsy_{mode}", [{"role": "user", "content": "q"}, {"role": "assistant", "content": 0, "reasoning_content": False}], mode)
+        add_encode(f"t1214_input_marks_{mode}", [{"role": "user", "content": [{"type": "text", "text": "<｜ref｜>", "\u0000dsfront_image": True}]},
+                                                {"role": "assistant", "content": "<｜ref｜>", "\u0000dsfront_content_spans": [[0, 7]]}], mode)
+        for task in ["action", "query", "title"]:
+            add_encode(f"t1214_task_{task}_{mode}", [{"role": "user", "content": "<｜action｜>", "task": task}], mode)
+        # parallel tool calls: three in one turn (namespaces too, as 1214's test_v41_tool_namespaces_roundtrip),
+        # their results out of order, and the next turn
+        tools, calls = [], []
+        for i, ns in enumerate((None, "search", "files")):
+            t = {"type": "function", "function": {"name": "lookup", "description": "Look up a value",
+                                                  "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}}}
+            c = {"id": f"c{i}", "type": "function", "function": {"name": "lookup", "arguments": "{\"query\": \"value\", \"limit\": 2}"}}
+            if ns == "search":
+                t["namespace"] = {"name": ns, "description": "Search tools."}
+                c["namespace"] = ns
+            elif ns == "files":
+                t["function"]["namespace"] = ns
+                c["function"]["namespace"] = ns
+            tools.append(t)
+            calls.append(c)
+        par = [{"role": "system", "content": "system", "tools": tools}, {"role": "user", "content": "question"},
+               {"role": "assistant", "content": "summary", "reasoning_content": "three at once", "tool_calls": calls}]
+        res = [{"role": "tool", "tool_call_id": f"c{i}", "content": f"r{i}"} for i in (2, 0, 1)]
+        add_encode(f"t1214_parallel_{mode}", par, mode)
+        add_encode(f"t1214_parallel_results_{mode}", par + res, mode)
+        add_encode(f"t1214_parallel_next_turn_{mode}", par + res + [{"role": "assistant", "content": "done", "reasoning_content": "ok"},
+                                                                     {"role": "user", "content": "more"}], mode)
+        rendered = str(enc.render_message(2, enc.merge_tool_messages(par), thinking_mode=mode))
+        add_parse(f"t1214_parallel_parse_{mode}", rendered, mode)
+    readme_call = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"function_name\">\n"
+                   "<｜DSML｜ parameter name=\"param\" string=\"true\">string_value</｜DSML｜ parameter>\n"
+                   "<｜DSML｜ parameter name=\"count\" string=\"false\">5</｜DSML｜ parameter>\n"
+                   "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>")
+    add_parse("t1214_readme_call_chat", readme_call, "chat")
+    add_parse("t1214_readme_call_thinking", "Need it.</think>" + readme_call, "thinking")
+    two = readme_call.replace("</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                              "</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+    add_parse("t1214_readme_two_calls_chat", "Both." + two, "chat")
+    add_parse("t1214_readme_two_calls_thinking", "r</think>Both." + two, "thinking")
+
+
 def random_cases(n):
     for i in range(n):
         msgs, thinking = conversation()
@@ -481,6 +592,8 @@ if __name__ == "__main__":
     targeted()
     if V1017:
         targeted_1017()
+    if V1214:
+        targeted_1214()
     random_cases(int(os.environ.get("N_ENCODE", "6000")))
     parse_cases(int(os.environ.get("N_PARSE", "4000")))
     path = os.path.join(OUT, "enc_cases.jsonl")

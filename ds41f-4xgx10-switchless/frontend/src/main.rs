@@ -15,9 +15,11 @@ fn usage() -> ! {
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
+                                kept across a turn's tool calls) or 1214 (DeepSeek-V4.1-Flash-1214's:
+                                1017's text, tokenised with only the template's own markers as control
+                                tokens, as its tokenize_prompt does)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -57,7 +59,9 @@ fn usage() -> ! {
       --prefill-tps N           simulated prefill tokens/s: 20000
       --max-context N           1048576
   dsfront tokcheck <cases.jsonl>                      compare against reference ids ({{\"text\",\"ids\"}} per line)
-  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py)
+  dsfront enccheck <cases.jsonl> [--encoding E]       compare the chat encoding with encoding.py's (tools/gen_encoding_cases.py);
+                                                      1214 cases also carry control spans, and token ids
+                                                      (checked when --tokenizer is given)
   dsfront tokenize <file>                             print ids of a file's text
   dsfront tokbench <file>                             tokenisation throughput
   every command that tokenises takes --tokenizer PATH ({DEFAULT_TOKENIZER})"
@@ -401,7 +405,7 @@ fn tokcheck(args: &[String]) {
 
 /// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{encode_messages_prompt, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -409,7 +413,9 @@ fn enccheck(args: &[String]) {
         std::process::exit(1)
     });
     let enc = encoding_opt(args);
+    let tok = opt(args, "--tokenizer").map(|_| load_tokenizer(args));
     let (mut n_enc, mut n_parse, mut n_stream, mut bad) = (0usize, 0usize, 0usize, 0usize);
+    let (mut n_spans, mut n_ids) = (0usize, 0usize);
     let mut rng = 0x9E3779B97F4A7C15u64;
     let mut report = |name: &str, what: String| {
         bad += 1;
@@ -434,20 +440,42 @@ fn enccheck(args: &[String]) {
                 o.add_default_bos_token = c["add_bos"].as_bool().unwrap();
                 o.reasoning_effort = c.get("reasoning_effort");
                 o.encoding = enc;
-                let got = encode_messages(&msgs, &o);
+                let got = encode_messages_prompt(&msgs, &o);
                 match (got, c.get("prompt")) {
-                    (Ok((p, imgs)), Some(Value::String(want))) => {
-                        if &p != want {
+                    (Ok((pr, imgs)), Some(Value::String(want))) => {
+                        let p = &pr.text;
+                        if p != want {
                             let k = p.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(p.len().min(want.len()));
                             let at = |s: &str| s.chars().skip(k.saturating_sub(20)).take(60).collect::<String>();
-                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(&p)));
+                            report(&name, format!("prompt differs at char {k}:\n  want {:?}\n  got  {:?}", at(want), at(p)));
                         } else if Value::Array(imgs) != c["images"] {
                             report(&name, "image records differ".into());
+                        } else if let (true, Some(Value::Array(ws))) = (enc.control_spans(), c.get("spans")) {
+                            n_spans += 1;
+                            let want_spans: Vec<(usize, usize)> =
+                                ws.iter().map(|x| (x[0].as_u64().unwrap() as usize, x[1].as_u64().unwrap() as usize)).collect();
+                            if pr.spans != want_spans {
+                                let k = pr.spans.iter().zip(&want_spans).position(|(a, b)| a != b).unwrap_or(pr.spans.len().min(want_spans.len()));
+                                let show = |v: &[(usize, usize)]| v.get(k).map(|&(a, e)| format!("{a}..{e} {:?}", &p[a..e]));
+                                report(&name, format!("control spans differ at #{k}: want {:?} got {:?}", show(&want_spans), show(&pr.spans)));
+                            } else if let (Some(t), Some(Value::Array(wi))) = (&tok, c.get("ids")) {
+                                n_ids += 1;
+                                let want_ids: Vec<u32> = wi.iter().map(|x| x.as_u64().unwrap() as u32).collect();
+                                // a few threads on long prompts, to cover the parallel split too
+                                match t.encode_controlled(p, &pr.spans, 1 + (n_ids % 4)) {
+                                    Ok(ids) if ids == want_ids => {}
+                                    Ok(ids) => {
+                                        let k = ids.iter().zip(&want_ids).position(|(a, b)| a != b).unwrap_or(ids.len().min(want_ids.len()));
+                                        report(&name, format!("token ids differ at {k}: want {:?} got {:?}", &want_ids[k..(k + 4).min(want_ids.len())], &ids[k..(k + 4).min(ids.len())]));
+                                    }
+                                    Err(e) => report(&name, format!("encode_controlled failed: {e}")),
+                                }
+                            }
                         }
                     }
                     (Err(e), Some(Value::String(_))) => report(&name, format!("port raised {e:?}, encoding.py did not")),
                     (Ok((p, _)), None) => {
-                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.chars().take(80).collect::<String>()))
+                        report(&name, format!("encoding.py raised {}, port gave {:?}", c["error"], p.text.chars().take(80).collect::<String>()))
                     }
                     _ => {}
                 }
@@ -518,7 +546,7 @@ fn enccheck(args: &[String]) {
         }
     }
     println!(
-        "{n_enc} encode cases, {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
+        "{n_enc} encode cases ({n_spans} with control spans, {n_ids} with token ids), {n_parse} parse cases ({n_stream} also streamed): {bad} mismatches in {:.2} s",
         t0.elapsed().as_secs_f64()
     );
     if bad > 0 {

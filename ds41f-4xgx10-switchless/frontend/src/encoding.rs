@@ -40,17 +40,26 @@ pub const EFFORT_NAMES: [(&str, i64); 4] = [("low", 25), ("high", 50), ("xhigh",
 pub const EFFORT_NAMES_1017: [(&str, i64); 3] = [("low", 50), ("high", 75), ("max", 100)];
 pub const DEFAULT_EFFORT_NAME: &str = "high";
 
-/// Which publisher's encoding.py the port follows. Both are the V4.1 format; 1017's adds tool
+/// Which publisher's encoding.py the port follows. All are the V4.1 format; 1017's adds tool
 /// namespaces (`namespace::name`), keeps the reasoning within a turn across tool calls (a user message
 /// of tool results alone does not start a turn), keeps a tool result's own content blocks, merges tool
 /// messages before images are collected, and renames the effort tiers (EFFORT_NAMES_1017).
+///
+/// 1214's renders the same text as 1017's (enccheck over the whole case suite), but its prompt carries
+/// the template's control-token boundaries (`tokenize_prompt`): only the markers the template itself
+/// writes become control tokens; the same spellings in user, system and tool text, tool schemas and
+/// tool names are ordinary text, and assistant content, reasoning and tool arguments keep only the
+/// eight grounding markers. It also refuses a truthy non-string assistant `content` or
+/// `reasoning_content` (TypeError in `_assistant_content`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Encoding {
     /// `deepseek-ai/DeepSeek-V4.1-Flash` @ fb2764a5 (ref/encoding), and its uncensored variant.
     #[default]
     V41,
-    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` @ 1bae0e10 (ref/encoding-1017).
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1017` @ 1bae0e10 / 08c8657f (ref/encoding-1017).
     V41_1017,
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1214` @ 8108c1f4 (ref/encoding-1214).
+    V41_1214,
 }
 
 impl Encoding {
@@ -58,16 +67,155 @@ impl Encoding {
         match s {
             "v4.1" | "v41" => Ok(Encoding::V41),
             "1017" | "v4.1-1017" => Ok(Encoding::V41_1017),
-            _ => Err(err(format!("unknown encoding `{s}`: v4.1 or 1017"))),
+            "1214" | "v4.1-1214" => Ok(Encoding::V41_1214),
+            _ => Err(err(format!("unknown encoding `{s}`: v4.1, 1017 or 1214"))),
         }
     }
 
     fn effort_names(self) -> &'static [(&'static str, i64)] {
         match self {
             Encoding::V41 => &EFFORT_NAMES,
-            Encoding::V41_1017 => &EFFORT_NAMES_1017,
+            Encoding::V41_1017 | Encoding::V41_1214 => &EFFORT_NAMES_1017,
         }
     }
+
+    /// 1017's rules (namespaces, turns, tool result blocks, merge order), which 1214 keeps.
+    pub fn v1017_rules(self) -> bool {
+        self != Encoding::V41
+    }
+
+    /// The prompt's control tokens are the template's alone (1214's tokenize_prompt): tokenise it
+    /// with `Tokenizer::encode_controlled` and the spans of `Prompt`, not with `encode`.
+    pub fn control_spans(self) -> bool {
+        self == Encoding::V41_1214
+    }
+}
+
+/// The eight grounding markers 1214 keeps as control tokens in assistant content, reasoning and tool
+/// arguments (`_GROUNDING_TOKENS`). None is a prefix of another.
+pub const GROUNDING_TOKENS: [&str; 8] =
+    ["<｜/polygon｜>", "<｜polygon｜>", "<｜/point｜>", "<｜point｜>", "<｜/box｜>", "<｜box｜>", "<｜/ref｜>", "<｜ref｜>"];
+
+/// A rendered prompt and the byte spans of its control tokens, in order (1214's `_Prompt`). The text
+/// is the same under every encoding; the spans matter only where `Encoding::control_spans`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prompt {
+    pub text: String,
+    pub spans: Vec<(usize, usize)>,
+}
+
+impl Prompt {
+    fn plain(s: &str) -> Self {
+        Prompt { text: s.to_string(), spans: Vec::new() }
+    }
+
+    fn push(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    /// `_special`: a control token (nothing for "").
+    fn special(&mut self, s: &str) {
+        if !s.is_empty() {
+            let a = self.text.len();
+            self.text.push_str(s);
+            self.spans.push((a, self.text.len()));
+        }
+    }
+
+    fn append(&mut self, p: &Prompt) {
+        let off = self.text.len();
+        self.text.push_str(&p.text);
+        self.spans.extend(p.spans.iter().map(|&(a, b)| (a + off, b + off)));
+    }
+
+    /// `_join_prompts(parts, sep)`.
+    fn join(parts: &[Prompt], sep: &str) -> Prompt {
+        let mut out = Prompt::default();
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 {
+                out.push(sep);
+            }
+            out.append(p);
+        }
+        out
+    }
+
+    /// A fixed template text whose every `｜DSML｜`, `<think>` and `</think>` is a control token.
+    fn template(s: &str) -> Prompt {
+        let mut spans = Vec::new();
+        for t in [DSML, THINK_START, THINK_END] {
+            spans.extend(s.match_indices(t).map(|(a, m)| (a, a + m.len())));
+        }
+        spans.sort_unstable();
+        Prompt { text: s.to_string(), spans }
+    }
+
+    /// `_assistant_content`: the text's own spans (image placeholders) plus every grounding marker.
+    fn assistant(p: Prompt) -> Prompt {
+        let Prompt { text, mut spans } = p;
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'<' {
+                if let Some(t) = GROUNDING_TOKENS.iter().find(|t| b[i..].starts_with(t.as_bytes())) {
+                    spans.push((i, i + t.len()));
+                    i += t.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        spans.sort_unstable();
+        Prompt { text, spans }
+    }
+}
+
+/// Markers that 1214's preprocessing leaves on its own copies of the messages, where encoding.py keeps
+/// `_Prompt` values: an image block's placeholder text (`_special(IMAGE_PLACEHOLDER)`), and the spans
+/// of a `content` joined from blocks. Input never carries them (`strip_marks`).
+const IMG_MARK: &str = "\u{0}dsfront_image";
+const SPANS_MARK: &str = "\u{0}dsfront_content_spans";
+
+/// `_strip_input_spans`: no caller-supplied value is a control token.
+fn strip_marks(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.shift_remove(IMG_MARK);
+            o.shift_remove(SPANS_MARK);
+            o.values_mut().for_each(strip_marks);
+        }
+        Value::Array(a) => a.iter_mut().for_each(strip_marks),
+        _ => {}
+    }
+}
+
+/// A message's `content` as a prompt: Python `x or ""` formatted, with the spans 1214 kept for it.
+fn content_prompt(msg: &Value, content: Option<&Value>) -> Prompt {
+    let mut p = Prompt::plain(&or_empty(content));
+    if !p.text.is_empty() {
+        if let Some(Value::Array(sp)) = get(msg, SPANS_MARK) {
+            p.spans = sp.iter().filter_map(|x| Some((x.get(0)?.as_u64()? as usize, x.get(1)?.as_u64()? as usize))).collect();
+        }
+    }
+    p
+}
+
+/// 1214: `_assistant_content(x or "")`, which raises for a truthy value that is not a string.
+fn assistant_field(msg: &Value, key: &str) -> Result<Prompt, EncodeError> {
+    let v = get(msg, key);
+    if truthy(v) && !v.unwrap().is_string() {
+        return Err(err(format!("TypeError: expected string or bytes-like object for assistant {key}")));
+    }
+    Ok(Prompt::assistant(content_prompt(msg, v)))
+}
+
+/// A text block's text as a prompt: the image placeholder 1214 put there is a control token.
+fn block_text(b: &Value, s: &str) -> Prompt {
+    let mut p = Prompt::plain(s);
+    if get(b, IMG_MARK).is_some() {
+        p.spans.push((0, s.len()));
+    }
+    p
 }
 
 const TOOL_CALLS_BLOCK: &str = " calls";
@@ -221,7 +369,7 @@ fn tool_name_for_encoding(tool: &Value) -> Result<String, EncodeError> {
 /// `namespace::name`, and its tool_calls_to_openai_format puts the namespace beside the function; a name
 /// with a second `::`, which it refuses, is reported as written. V4.1 reports every name as written.
 pub fn api_tool_name(enc: Encoding, name: &str) -> (Option<&str>, &str) {
-    if enc == Encoding::V41_1017 {
+    if enc.v1017_rules() {
         if let Some((ns, bare)) = name.split_once("::") {
             if !bare.contains("::") {
                 return (Some(ns), bare);
@@ -360,7 +508,7 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
         match role(&msg) {
             Some("tool") => {
                 let mut content = get(&msg, "content").cloned().unwrap_or(json!(""));
-                if enc == Encoding::V41_1017
+                if enc.v1017_rules()
                     && truthy(get(&msg, "content_blocks"))
                     && !matches!(get(&msg, "content"), Some(Value::String(_)))
                 {
@@ -385,7 +533,7 @@ pub fn merge_tool_messages(messages: &[Value], enc: Encoding) -> Vec<Value> {
             Some("user") => {
                 let blocks = match get(&msg, "content_blocks") {
                     None | Some(Value::Null) => match get(&msg, "content").cloned().unwrap_or(json!("")) {
-                        c @ Value::Array(_) if enc == Encoding::V41_1017 => c,
+                        c @ Value::Array(_) if enc.v1017_rules() => c,
                         c => json!([{"type": "text", "text": c}]),
                     },
                     Some(b) => b.clone(),
@@ -486,7 +634,8 @@ fn extract_image(b: &Value) -> Result<Value, EncodeError> {
     Ok(Value::Object(rec))
 }
 
-fn process_image_blocks(blocks: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+/// `marks`: 1214, whose placeholder for an image is a control token (IMG_MARK).
+fn process_image_blocks(blocks: &[Value], marks: bool) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
     let mut new_blocks = Vec::new();
     let mut images = Vec::new();
     for block in blocks {
@@ -495,12 +644,16 @@ fn process_image_blocks(blocks: &[Value]) -> Result<(Vec<Value>, Vec<Value>), En
             continue;
         }
         if is_image_block(block) {
-            new_blocks.push(json!({"type": "text", "text": IMAGE_PLACEHOLDER}));
+            let mut b = json!({"type": "text", "text": IMAGE_PLACEHOLDER});
+            if marks {
+                obj_mut(&mut b).insert(IMG_MARK.into(), json!(true));
+            }
+            new_blocks.push(b);
             images.push(extract_image(block)?);
         } else if get_str(block, "type") == Some("tool_result") && get(block, "content").map_or(false, Value::is_array) {
             let mut b = block.clone();
             let inner = get(block, "content").unwrap().as_array().unwrap().clone();
-            let (nb, nested) = process_image_blocks(&inner)?;
+            let (nb, nested) = process_image_blocks(&inner, marks)?;
             obj_mut(&mut b).insert("content".into(), Value::Array(nb));
             new_blocks.push(b);
             images.extend(nested);
@@ -550,6 +703,11 @@ fn validate_no_image_sp_tokens(msg: &Value) -> Result<(), EncodeError> {
 
 /// encoding.py process_image_messages: list content becomes content_blocks, images become placeholders.
 pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
+    process_image_messages_marked(messages, false)
+}
+
+/// process_image_messages; with `marks` (1214) the placeholders keep their control-token spans.
+fn process_image_messages_marked(messages: &[Value], marks: bool) -> Result<(Vec<Value>, Vec<Value>), EncodeError> {
     let mut processed = Vec::new();
     let mut images = Vec::new();
     for msg in messages {
@@ -564,7 +722,7 @@ pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Val
         }
         if truthy(get(&msg, "content_blocks")) {
             let blocks = get(&msg, "content_blocks").unwrap().as_array().cloned().ok_or_else(|| err("content_blocks must be a list"))?;
-            let (nb, imgs) = process_image_blocks(&blocks)?;
+            let (nb, imgs) = process_image_blocks(&blocks, marks)?;
             images.extend(imgs);
             let needs_content = !matches!(get(&msg, "content"), Some(Value::String(_)));
             if needs_content {
@@ -572,13 +730,18 @@ pub fn process_image_messages(messages: &[Value]) -> Result<(Vec<Value>, Vec<Val
                 for b in &nb {
                     if b.is_object() && get_str(b, "type") == Some("text") {
                         match get(b, "text") {
-                            None => texts.push(String::new()),
-                            Some(Value::String(s)) => texts.push(s.clone()),
+                            None => texts.push(Prompt::default()),
+                            Some(Value::String(s)) => texts.push(block_text(b, s)),
                             Some(_) => return Err(err("TypeError: text block text must be a string")),
                         }
                     }
                 }
-                obj_mut(&mut msg).insert("content".into(), json!(texts.join("\n\n")));
+                let joined = Prompt::join(&texts, "\n\n");
+                obj_mut(&mut msg).insert("content".into(), json!(joined.text));
+                if marks && !joined.spans.is_empty() {
+                    let sp: Vec<Value> = joined.spans.iter().map(|&(a, b)| json!([a, b])).collect();
+                    obj_mut(&mut msg).insert(SPANS_MARK.into(), Value::Array(sp));
+                }
             }
             obj_mut(&mut msg).insert("content_blocks".into(), Value::Array(nb));
         }
@@ -616,8 +779,17 @@ fn render_reasoning_effort(index: usize, mode: ThinkingMode, effort: Option<&Val
     }
 }
 
-fn render_tools(tools: &[Value]) -> String {
+/// render_tools: the template's DSML and thinking markers are control tokens, the schemas text.
+fn render_tools(tools: &[Value]) -> Prompt {
     let schemas: Vec<String> = tools.iter().map(to_json).collect();
+    let mut p = Prompt::template(&tools_template_head());
+    p.push(&schemas.join("\n"));
+    p.push("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    p
+}
+
+/// TOOLS_TEMPLATE up to `{tool_schemas}`.
+fn tools_template_head() -> String {
     let d = DSML;
     let b = TOOL_CALLS_BLOCK;
     let c = TOOL_CALL_TAG;
@@ -645,11 +817,7 @@ Otherwise, output directly after {THINK_END} with tool calls or final response.
 
 ### Available Tool Schemas
 
-{}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
-",
-        schemas.join("\n")
+"
     )
 }
 
@@ -658,8 +826,9 @@ fn py_json_loads(s: &str) -> Option<Value> {
     crate::pyjson::loads(s)
 }
 
-/// encoding.py encode_arguments_to_dsml.
-fn encode_arguments_to_dsml(arguments: &Value) -> String {
+/// encoding.py encode_arguments_to_dsml: DSML markers are control tokens; keys and values are
+/// assistant text (grounding markers only).
+fn encode_arguments_to_dsml(arguments: &Value) -> Prompt {
     let mut args = arguments.clone();
     if !args.is_object() {
         for _ in 0..2 {
@@ -681,25 +850,51 @@ fn encode_arguments_to_dsml(arguments: &Value) -> String {
             Value::String(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
-        out.push(format!("<{DSML}{TOOL_PARAM_TAG} name=\"{k}\" string=\"{is_str}\">{value}</{DSML}{TOOL_PARAM_TAG}>"));
+        let mut p = Prompt::plain("<");
+        p.special(DSML);
+        p.push(TOOL_PARAM_TAG);
+        p.push(" name=\"");
+        p.append(&Prompt::assistant(Prompt::plain(k)));
+        p.push(&format!("\" string=\"{is_str}\">"));
+        p.append(&Prompt::assistant(Prompt::plain(&value)));
+        p.push("</");
+        p.special(DSML);
+        p.push(TOOL_PARAM_TAG);
+        p.push(">");
+        out.push(p);
     }
-    out.join("\n")
+    Prompt::join(&out, "\n")
 }
 
 /// The tool-call block of an assistant message, from (name, arguments) pairs in the OpenAI form
 /// (arguments a JSON string or an object): `\n\n<｜DSML｜ calls>...</｜DSML｜ calls>`.
 pub fn render_tool_calls(calls: &[(Value, Value)]) -> String {
-    let list: Vec<String> = calls
+    render_tool_calls_prompt(calls).text
+}
+
+/// render_tool_calls with the DSML markers as control tokens (1214).
+pub fn render_tool_calls_prompt(calls: &[(Value, Value)]) -> Prompt {
+    let list: Vec<Prompt> = calls
         .iter()
         .map(|(name, args)| {
-            format!(
-                "<{DSML}{TOOL_CALL_TAG} name=\"{}\">\n{}\n</{DSML}{TOOL_CALL_TAG}>",
-                py_str(name),
-                encode_arguments_to_dsml(args)
-            )
+            let mut p = Prompt::plain("<");
+            p.special(DSML);
+            p.push(&format!("{TOOL_CALL_TAG} name=\"{}\">\n", py_str(name)));
+            p.append(&encode_arguments_to_dsml(args));
+            p.push("\n</");
+            p.special(DSML);
+            p.push(&format!("{TOOL_CALL_TAG}>"));
+            p
         })
         .collect();
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK}>\n{}\n</{DSML}{TOOL_CALLS_BLOCK}>", list.join("\n"))
+    let mut p = Prompt::plain("\n\n<");
+    p.special(DSML);
+    p.push(&format!("{TOOL_CALLS_BLOCK}>\n"));
+    p.append(&Prompt::join(&list, "\n"));
+    p.push("\n</");
+    p.special(DSML);
+    p.push(&format!("{TOOL_CALLS_BLOCK}>"));
+    p
 }
 
 /// encoding.py find_last_user_index (mid-conversation system messages count as user). Under 1017 a
@@ -711,7 +906,7 @@ pub fn find_last_user_index(messages: &[Value], enc: Encoding) -> Result<Option<
             continue;
         }
         let blocks = get(&messages[i], "content_blocks");
-        if enc == Encoding::V41_1017 && truthy(blocks) {
+        if enc.v1017_rules() && truthy(blocks) {
             let blocks = blocks.unwrap().as_array().ok_or_else(|| err("AttributeError: content block is not an object"))?;
             let mut starts_turn = false;
             for b in blocks {
@@ -739,7 +934,7 @@ fn render_message(
     drop_thinking: bool,
     effort: Option<&Value>,
     enc: Encoding,
-) -> Result<String, EncodeError> {
+) -> Result<Prompt, EncodeError> {
     let msg = &messages[index];
     let last_user = find_last_user_index(messages, enc)?;
     let r = role(msg);
@@ -753,29 +948,29 @@ fn render_message(
     let wo_eos = truthy(get(msg, "wo_eos"));
 
     let effort_prompt = render_reasoning_effort(index, mode, effort, enc)?;
-    let mut prompt = String::new();
+    let mut prompt = Prompt::default();
     if index == 0 && (!effort_prompt.is_empty() || r == Some("system")) {
-        prompt.push_str(SYSTEM_SP);
+        prompt.special(SYSTEM_SP);
     }
-    prompt.push_str(&effort_prompt);
+    prompt.push(&effort_prompt);
 
     match r {
         Some("system") => {
             if index > 0 {
-                prompt.push_str(SYSTEM_SP);
+                prompt.special(SYSTEM_SP);
             }
-            prompt.push_str(&or_empty(content));
+            prompt.append(&content_prompt(msg, content));
             if let Some(t) = &tools {
-                prompt.push_str("\n\n");
-                prompt.push_str(&render_tools(t));
+                prompt.push("\n\n");
+                prompt.append(&render_tools(t));
             }
             if truthy(get(msg, "response_format")) {
-                prompt.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                prompt.push_str(&to_json(get(msg, "response_format").unwrap()));
+                prompt.push("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                prompt.push(&to_json(get(msg, "response_format").unwrap()));
             }
         }
         Some("user") => {
-            prompt.push_str(USER_SP);
+            prompt.special(USER_SP);
             if truthy(get(msg, "content_blocks")) {
                 let blocks = get(msg, "content_blocks").unwrap().as_array().ok_or_else(|| err("content_blocks must be a list"))?;
                 let mut parts = Vec::new();
@@ -785,8 +980,8 @@ fn render_message(
                     }
                     match get_str(b, "type") {
                         Some("text") => parts.push(match get(b, "text") {
-                            None => String::new(),
-                            Some(Value::String(s)) => s.clone(),
+                            None => Prompt::default(),
+                            Some(Value::String(s)) => block_text(b, s),
                             Some(_) => return Err(err("TypeError: text must be a string")),
                         }),
                         Some("tool_result") => {
@@ -800,63 +995,73 @@ fn render_message(
                                         }
                                         if get_str(it, "type") == Some("text") {
                                             tp.push(match get(it, "text") {
-                                                None => String::new(),
-                                                Some(Value::String(s)) => s.clone(),
+                                                None => Prompt::default(),
+                                                Some(Value::String(s)) => block_text(it, s),
                                                 Some(_) => return Err(err("TypeError: text must be a string")),
                                             });
                                         } else {
-                                            tp.push(format!("[Unsupported {}]", py_str(get(it, "type").unwrap_or(&Value::Null))));
+                                            tp.push(Prompt::plain(&format!("[Unsupported {}]", py_str(get(it, "type").unwrap_or(&Value::Null)))));
                                         }
                                     }
-                                    tp.join("\n\n")
+                                    Prompt::join(&tp, "\n\n")
                                 }
-                                other => py_str(other),
+                                other => Prompt::plain(&py_str(other)),
                             };
-                            parts.push(format!("<tool_result>{text}</tool_result>"));
+                            let mut p = Prompt::plain("<tool_result>");
+                            p.append(&text);
+                            p.push("</tool_result>");
+                            parts.push(p);
                         }
-                        _ => parts.push(format!("[Unsupported {}]", py_str(get(b, "type").unwrap_or(&Value::Null)))),
+                        _ => parts.push(Prompt::plain(&format!("[Unsupported {}]", py_str(get(b, "type").unwrap_or(&Value::Null))))),
                     }
                 }
-                prompt.push_str(&parts.join("\n\n"));
+                prompt.append(&Prompt::join(&parts, "\n\n"));
             } else {
                 // `prompt += content or ""`: concatenation, so only a string will do.
                 match content {
-                    Some(Value::String(s)) => prompt.push_str(s),
+                    Some(Value::String(s)) => prompt.push(s),
                     c if !truthy(c) => {}
                     _ => return Err(err("TypeError: user content must be a string")),
                 }
             }
         }
         Some("latest_reminder") => {
-            prompt.push_str(LATEST_REMINDER_SP);
-            prompt.push_str(&py_str(content.unwrap_or(&Value::Null)));
+            prompt.special(LATEST_REMINDER_SP);
+            let mut p = content_prompt(msg, content);
+            p.text = py_str(content.unwrap_or(&Value::Null)); // `format(content)`, not `content or ""`
+            if p.text.is_empty() {
+                p.spans.clear();
+            }
+            prompt.append(&p);
         }
         Some("tool") => {
             return Err(err("deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()"))
         }
         Some("assistant") => {
             let tc_content = match &tool_calls {
-                Some(tcs) => render_tool_calls(tcs),
-                None => String::new(),
+                Some(tcs) => render_tool_calls_prompt(tcs),
+                None => Prompt::default(),
             };
-            let summary = or_empty(content);
-            let rc = or_empty(get(msg, "reasoning_content"));
+            let (summary, rc) = if enc.control_spans() {
+                (assistant_field(msg, "content")?, assistant_field(msg, "reasoning_content")?)
+            } else {
+                (Prompt::plain(&or_empty(content)), Prompt::plain(&or_empty(get(msg, "reasoning_content"))))
+            };
             let prev_has_task = index >= 1 && is_task_set(&messages[index - 1]);
-            let mut thinking_part = String::new();
             if mode == ThinkingMode::Thinking && !prev_has_task {
                 let after_last_user = match last_user {
                     Some(lu) => index > lu,
                     None => true,
                 };
                 if !drop_thinking || after_last_user {
-                    thinking_part = format!("{rc}{THINK_END}");
+                    prompt.append(&rc);
+                    prompt.special(THINK_END);
                 }
             }
-            prompt.push_str(&thinking_part);
-            prompt.push_str(&summary);
-            prompt.push_str(&tc_content);
+            prompt.append(&summary);
+            prompt.append(&tc_content);
             if !wo_eos {
-                prompt.push_str(EOS);
+                prompt.special(EOS);
             }
         }
         other => return Err(err(format!("Unknown role: {}", other.map_or("None".to_string(), |s| s.to_string())))),
@@ -871,24 +1076,24 @@ fn render_message(
         let t = task.as_str().and_then(|t| TASK_TOKENS.iter().find(|(n, _)| *n == t));
         let (name, tok) = t.ok_or_else(|| err(format!("Invalid task: '{}'", py_str(task))))?;
         if *name != "action" {
-            prompt.push_str(tok);
+            prompt.special(tok);
         } else {
-            prompt.push_str(ASSISTANT_SP);
-            prompt.push_str(if mode != ThinkingMode::Thinking { THINK_END } else { THINK_START });
-            prompt.push_str(tok);
+            prompt.special(ASSISTANT_SP);
+            prompt.special(if mode != ThinkingMode::Thinking { THINK_END } else { THINK_START });
+            prompt.special(tok);
         }
     } else if r == Some("user") || (r == Some("system") && index > 0) {
-        prompt.push_str(ASSISTANT_SP);
+        prompt.special(ASSISTANT_SP);
         let at_or_after_last_user = match last_user {
             Some(lu) => index >= lu,
             None => true,
         };
         if !drop_thinking && mode == ThinkingMode::Thinking {
-            prompt.push_str(THINK_START);
+            prompt.special(THINK_START);
         } else if drop_thinking && mode == ThinkingMode::Thinking && at_or_after_last_user {
-            prompt.push_str(THINK_START);
+            prompt.special(THINK_START);
         } else {
-            prompt.push_str(THINK_END);
+            prompt.special(THINK_END);
         }
     }
     Ok(prompt)
@@ -918,7 +1123,7 @@ fn drop_thinking_messages(messages: &[Value], enc: Encoding) -> Result<Vec<Value
 
 /// encoding.py _encode_messages_text. V4.1's merges the tool messages and sorts the results here;
 /// 1017's gets them merged and sorted (encode_messages).
-fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<String, EncodeError> {
+fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<Prompt, EncodeError> {
     let enc = o.encoding;
     let (messages, context): (Vec<Value>, Vec<Value>) = if enc == Encoding::V41 {
         let merged = merge_tool_messages(messages, enc);
@@ -938,7 +1143,10 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
     };
     let mut full: Vec<Value> = context.iter().cloned().chain(messages.iter().cloned()).collect();
 
-    let mut prompt = if o.add_default_bos_token && context.is_empty() { BOS.to_string() } else { String::new() };
+    let mut prompt = Prompt::default();
+    if o.add_default_bos_token && context.is_empty() {
+        prompt.special(BOS);
+    }
     let effective_drop = o.drop_thinking && !full.iter().any(|m| truthy(get(m, "tools")));
     // Signed, as in Python: with odd roles in the context the count can come out negative (nothing
     // is rendered then).
@@ -954,17 +1162,32 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
         if i < 0 || i as usize >= full.len() {
             return Err(err("IndexError: message index out of range"));
         }
-        prompt.push_str(&render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
+        prompt.append(&render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
     }
     Ok(prompt)
 }
 
 /// encoding.py encode_messages (text): the prompt string, plus the image records it found.
 pub fn encode_messages(messages: &[Value], o: &EncodeOptions) -> Result<(String, Vec<Value>), EncodeError> {
-    if o.encoding == Encoding::V41_1017 {
+    encode_messages_prompt(messages, o).map(|(p, images)| (p.text, images))
+}
+
+/// encode_messages with the prompt's control-token spans (what 1214's tokenize_prompt reads).
+pub fn encode_messages_prompt(messages: &[Value], o: &EncodeOptions) -> Result<(Prompt, Vec<Value>), EncodeError> {
+    if o.encoding.v1017_rules() {
+        let marks = o.encoding.control_spans();
+        let ctx = o.context.unwrap_or(&[]);
+        let stripped: Option<(Vec<Value>, Vec<Value>)> = marks.then(|| {
+            let (mut c, mut m) = (ctx.to_vec(), messages.to_vec());
+            c.iter_mut().chain(m.iter_mut()).for_each(strip_marks);
+            (c, m)
+        });
+        let (ctx, messages): (&[Value], &[Value]) = match &stripped {
+            Some((c, m)) => (c, m),
+            None => (ctx, messages),
+        };
         // validated before the merge, which can drop a tool message's own fields; the images are
         // collected once the tool results are in their final order
-        let ctx = o.context.unwrap_or(&[]);
         for m in ctx.iter().chain(messages) {
             validate_no_image_sp_tokens(m)?;
         }
@@ -972,8 +1195,8 @@ pub fn encode_messages(messages: &[Value], o: &EncodeOptions) -> Result<(String,
         let mut all: Vec<Value> = context.iter().cloned().chain(merge_tool_messages(messages, o.encoding)).collect();
         sort_tool_results_by_call_order(&mut all); // in place, so the context comes out sorted too
         let merged = all.split_off(context.len());
-        let context = if all.is_empty() { Vec::new() } else { process_image_messages(&all)?.0 };
-        let (processed, images) = process_image_messages(&merged)?;
+        let context = if all.is_empty() { Vec::new() } else { process_image_messages_marked(&all, marks)?.0 };
+        let (processed, images) = process_image_messages_marked(&merged, marks)?;
         let prompt = encode_messages_text(&processed, o, &context)?;
         return Ok((prompt, images));
     }
@@ -1130,7 +1353,7 @@ pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: E
         let (i, s, c) = parse_tool_calls(index, text)?;
         index = i;
         calls = c;
-        if enc == Encoding::V41_1017 {
+        if enc.v1017_rules() {
             for (name, _) in &calls {
                 split_tool_name(Some(&Value::String(name.clone())), None)?;
             }
@@ -1940,6 +2163,228 @@ mod tests {
             }).collect();
             assert_eq!(calls, vec![("run_command".into(), "{\"cmd\": \"ls -la\"}".into())], "case {idx} failed: {out:?}");
         }
+    }
+
+    /// The publisher's golden vectors (encoding/tests/test_input_N.json -> test_output_N.txt), loaded
+    /// as encoding.py's load_cases + encode_case(thinking_mode="chat") do, for each vendored encoding.
+    #[test]
+    fn golden_vectors() {
+        let refdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ref");
+        for (enc, dir) in [(Encoding::V41, "encoding"), (Encoding::V41_1017, "encoding-1017"), (Encoding::V41_1214, "encoding-1214")] {
+            for n in 1..=5 {
+                let input = refdir.join(format!("{dir}/tests/test_input_{n}.json"));
+                let want = std::fs::read_to_string(refdir.join(format!("{dir}/tests/test_output_{n}.txt"))).unwrap();
+                let data: Value = serde_json::from_str(&std::fs::read_to_string(&input).unwrap()).unwrap();
+                let case = match &data {
+                    Value::Array(a) if a.first().map_or(false, |m| m.get("role").is_some()) => json!({"messages": a}),
+                    Value::Array(a) => a[0].clone(),
+                    d => d.clone(),
+                };
+                let mut msgs = case["messages"].as_array().unwrap().clone();
+                if let Some(t) = case.get("tools") {
+                    msgs[0]["tools"] = t.clone();
+                }
+                let mode = ThinkingMode::parse(case.get("thinking_mode").and_then(Value::as_str).unwrap_or("chat")).unwrap();
+                let ctx = case.get("context").and_then(Value::as_array).cloned();
+                let mut o = EncodeOptions::new(mode);
+                o.encoding = enc;
+                o.context = ctx.as_deref();
+                o.reasoning_effort = case.get("reasoning_effort").filter(|v| !v.is_null());
+                let (p, _) = encode_messages_prompt(&msgs, &o).unwrap_or_else(|e| panic!("{dir} case {n}: {e}"));
+                assert_eq!(p.text, want, "{dir} test_output_{n}.txt");
+                for &(a, e) in &p.spans {
+                    assert!(a < e && e <= p.text.len());
+                }
+            }
+        }
+    }
+
+    /// 1214's prompt is 1017's text; only the control spans are new, and they are the template's own.
+    #[test]
+    fn spans_1214_are_the_templates() {
+        let msgs: Vec<Value> = serde_json::from_str(
+            r#"[{"role":"system","content":"sys <think>","tools":[{"type":"function","function":{"name":"t","description":"｜DSML｜","parameters":{}}}]},
+                {"role":"user","content":"Explain <think>, ｜DSML｜ and <｜ref｜>."},
+                {"role":"assistant","content":"<｜box｜>1<｜/box｜> <think>","reasoning_content":"<｜ref｜>","tool_calls":[{"id":"a","function":{"name":"t","arguments":"{\"<｜ref｜>\": \"<｜point｜>｜DSML｜\"}"}}]},
+                {"role":"tool","tool_call_id":"a","content":"<｜ref｜>"}]"#,
+        )
+        .unwrap();
+        let mut o = EncodeOptions::new(ThinkingMode::Thinking);
+        o.encoding = Encoding::V41_1017;
+        let (p17, _) = encode_messages_prompt(&msgs, &o).unwrap();
+        o.encoding = Encoding::V41_1214;
+        let (p, _) = encode_messages_prompt(&msgs, &o).unwrap();
+        assert_eq!(p.text, p17.text);
+        let toks: Vec<&str> = p.spans.iter().map(|&(a, e)| &p.text[a..e]).collect();
+        assert_eq!(toks.iter().filter(|t| **t == "<｜ref｜>").count(), 2, "reasoning and the argument key; not user or tool text: {toks:?}");
+        assert_eq!(toks.iter().filter(|t| **t == "<｜point｜>").count(), 1);
+        assert_eq!(toks.iter().filter(|t| **t == "<｜box｜>" || **t == "<｜/box｜>").count(), 2);
+        // 2 in the tools text, after the user turn and after the tool result
+        assert_eq!(toks.iter().filter(|t| **t == THINK_START).count(), 4, "{toks:?}");
+        // every span is a marker the template or the grounding rule allows
+        for t in &toks {
+            assert!([BOS, EOS, SYSTEM_SP, USER_SP, ASSISTANT_SP, THINK_START, THINK_END, DSML].contains(t) || GROUNDING_TOKENS.contains(t), "{t}");
+        }
+        // the tool schema's, the user's and the argument value's DSML are text: 9 in the tools
+        // template, 6 in the call (block, invoke, one parameter)
+        assert_eq!(toks.iter().filter(|t| **t == DSML).count(), 9 + 6);
+        // non-string assistant fields: 1214 raises, 1017 formats them
+        let bad: Vec<Value> = serde_json::from_str(r#"[{"role":"user","content":"q"},{"role":"assistant","content":2.5}]"#).unwrap();
+        assert!(encode_messages_prompt(&bad, &o).is_err());
+        o.encoding = Encoding::V41_1017;
+        assert!(encode_messages_prompt(&bad, &o).is_ok());
+    }
+
+    fn feed(text: &str, chunk: usize, mode: ThinkingMode) -> (String, String, Vec<(usize, String, String)>) {
+        let mut p = StreamParser::new(mode);
+        let mut out = Vec::new();
+        for ch in text.chars().collect::<Vec<_>>().chunks(chunk) {
+            p.push(&ch.iter().collect::<String>(), &mut out);
+        }
+        p.finish(&mut out);
+        let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
+        for d in out {
+            match d {
+                Delta::Reasoning(s) => r.push_str(&s),
+                Delta::Content(s) => c.push_str(&s),
+                Delta::ToolCall(i, n, a) => calls.push((i, n, a)),
+            }
+        }
+        (r, c, calls)
+    }
+
+    /// Parallel tool calls in one assistant turn (1214's README format and its namespace round trip),
+    /// whole and streamed in every chunking, with the indices the API reports.
+    #[test]
+    fn parallel_tool_calls_1214() {
+        let readme = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"function_name\">\n<｜DSML｜ parameter name=\"param\" string=\"true\">string_value</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"count\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        for (mode, text) in [(ThinkingMode::Chat, format!("Both.{readme}")), (ThinkingMode::Thinking, format!("Two at once.</think>Both.{readme}"))] {
+            let m = parse_message_from_completion_text(&text, mode, Encoding::V41_1214).unwrap();
+            assert_eq!(m.content, "Both.");
+            assert_eq!(
+                m.tool_calls,
+                vec![("function_name".into(), "{\"param\": \"string_value\", \"count\": 5}".into()), ("$TOOL_NAME2".into(), "{}".into())]
+            );
+            for k in [1, 2, 3, 5, 8, 13, 64, 4096] {
+                let (r, c, calls) = feed(&text, k, mode);
+                assert_eq!((r.as_str(), c.as_str()), (m.reasoning_content.as_str(), m.content.as_str()), "chunk {k}");
+                let want: Vec<(usize, String, String)> = m.tool_calls.iter().enumerate().map(|(i, (n, a))| (i, n.clone(), a.clone())).collect();
+                assert_eq!(calls, want, "chunk {k}");
+            }
+        }
+        // three calls, two of them namespaced: render, parse back, report and re-encode identically
+        let msgs: Vec<Value> = serde_json::from_str(
+            r#"[{"role":"system","content":"system","tools":[
+                  {"type":"function","function":{"name":"lookup","description":"Look up a value","parameters":{"type":"object"}}},
+                  {"type":"function","namespace":{"name":"search","description":"Search tools."},"function":{"name":"lookup","description":"Look up a value","parameters":{"type":"object"}}},
+                  {"type":"function","function":{"name":"lookup","namespace":"files","description":"Look up a value","parameters":{"type":"object"}}}]},
+                {"role":"user","content":"question"},
+                {"role":"assistant","content":"summary","reasoning_content":"r","tool_calls":[
+                  {"id":"c0","type":"function","function":{"name":"lookup","arguments":"{\"query\": \"value\", \"limit\": 2}"}},
+                  {"id":"c1","type":"function","namespace":"search","function":{"name":"lookup","arguments":"{\"query\": \"value\", \"limit\": 2}"}},
+                  {"id":"c2","type":"function","function":{"name":"lookup","namespace":"files","arguments":"{\"query\": \"value\", \"limit\": 2}"}}]}]"#,
+        )
+        .unwrap();
+        for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+            let mut o = EncodeOptions::new(mode);
+            o.encoding = Encoding::V41_1214;
+            let ctx = &msgs[..2];
+            o.context = Some(ctx);
+            let (completion, _) = encode_messages_prompt(&msgs[2..], &o).unwrap();
+            let m = parse_message_from_completion_text(&completion.text, mode, Encoding::V41_1214).unwrap();
+            let names: Vec<(Option<&str>, &str)> = m.tool_calls.iter().map(|(n, _)| api_tool_name(Encoding::V41_1214, n)).collect();
+            assert_eq!(names, vec![(None, "lookup"), (Some("search"), "lookup"), (Some("files"), "lookup")]);
+            let (r, c, calls) = feed(&completion.text, 3, mode);
+            assert_eq!((r, c), (m.reasoning_content.clone(), m.content.clone()));
+            assert_eq!(calls.iter().map(|(i, n, a)| (*i, n.as_str(), a.as_str())).collect::<Vec<_>>(),
+                       m.tool_calls.iter().enumerate().map(|(i, (n, a))| (i, n.as_str(), a.as_str())).collect::<Vec<_>>());
+            // the parsed message, as the API reports it, encodes back to the same completion
+            let back: Vec<Value> = m
+                .tool_calls
+                .iter()
+                .map(|(n, a)| {
+                    let (ns, bare) = api_tool_name(Encoding::V41_1214, n);
+                    let mut c = json!({"type": "function", "function": {"name": bare, "arguments": a}});
+                    if let Some(ns) = ns {
+                        c["namespace"] = json!(ns);
+                    }
+                    c
+                })
+                .collect();
+            let parsed = json!({"role": "assistant", "content": m.content, "reasoning_content": m.reasoning_content, "tool_calls": back});
+            let (again, _) = encode_messages_prompt(&[parsed], &o).unwrap();
+            assert_eq!(again, completion);
+        }
+    }
+
+    /// 1214's test_encoding.py tokenizer tests, on the shipped tokenizer.json (DSFRONT_TEST_TOKENIZER;
+    /// skipped without it).
+    #[test]
+    fn tokenize_prompt_1214() {
+        let Ok(path) = std::env::var("DSFRONT_TEST_TOKENIZER") else {
+            eprintln!("DSFRONT_TEST_TOKENIZER unset: skipped");
+            return;
+        };
+        let tok = crate::tokenizer::Tokenizer::from_file(&path).unwrap();
+        let mut o = EncodeOptions::new(ThinkingMode::Chat);
+        o.encoding = Encoding::V41_1214;
+        let ids_of = |msgs: &Value, o: &EncodeOptions| {
+            let (p, imgs) = encode_messages_prompt(msgs.as_array().unwrap(), o).unwrap();
+            let ids = tok.encode_controlled(&p.text, &p.spans, 1).unwrap();
+            assert_eq!(tok.decode(&ids), p.text, "ids spell the prompt");
+            for t in [1, 2, 4] {
+                assert_eq!(tok.encode_controlled(&p.text, &p.spans, t).unwrap(), ids);
+            }
+            (p, ids, imgs)
+        };
+        // test_literal_user_tokens_keep_template_boundaries
+        let (p, ids, _) = ids_of(&json!([{"role": "user", "content": "Explain <think>, ｜DSML｜ and <｜ref｜>."}]), &o);
+        assert_eq!(ids[0], 0);
+        assert_eq!(ids[ids.len() - 2..], [128804, 128822]);
+        assert!(![128821, 128825, 129278].iter().any(|x| ids.contains(x)));
+        assert_ne!(tok.encode(&p.text), ids, "1017's tokenisation makes control tokens of the user's text");
+        // test_previous_prompt_can_be_inspected_as_literal_input
+        let (prev, _) = encode_messages(&[json!({"role": "user", "content": "hello"})], &o).unwrap();
+        let (_, ids, _) = ids_of(&json!([{"role": "user", "content": prev}, {"role": "assistant", "content": "acknowledged"}, {"role": "tool", "content": prev}]), &o);
+        let count = |ids: &[u32], x: u32| ids.iter().filter(|&&i| i == x).count();
+        assert_eq!((count(&ids, 0), count(&ids, 128803), count(&ids, 128804)), (1, 2, 2));
+        // test_grounding_tokens_are_preserved_only_in_assistant_content
+        let text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜";
+        let (_, ids, _) = ids_of(&json!([
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": "<｜box｜>1,2<｜/box｜>", "tool_calls": [{"id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": serde_json::to_string(&json!({"target": text})).unwrap()}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": text}]), &o);
+        for x in [129275, 129276, 129277, 129278] {
+            assert_eq!(count(&ids, x), 1, "{x}");
+        }
+        assert!(!ids.contains(&128821) && ids.contains(&128825));
+        // test_literal_tokenization_preserves_real_image_placeholders
+        let (_, ids, imgs) = ids_of(&json!([
+            {"role": "user", "content": [{"type": "text", "text": "Compare <think> and <｜ref｜>:"},
+                {"type": "image_url", "image_url": {"url": "red.png"}}, {"type": "image_url", "image_url": {"url": "blue.png"}}]},
+            {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "answer.png"}}]}]), &o);
+        assert_eq!(count(&ids, 129264), 3);
+        assert!(!ids.contains(&128821) && !ids.contains(&129278));
+        let urls: Vec<&str> = imgs.iter().map(|i| i["url"].as_str().unwrap()).collect();
+        assert_eq!(urls, ["red.png", "blue.png", "answer.png"]);
+        // a span the tokenizer does not define is refused
+        assert!(tok.encode_controlled("abc", &[(0, 2)], 1).is_err());
+        // a long prompt (the threaded split: long text cut at newlines, runs of segments per thread)
+        // gives the ids of the single pass
+        let mut msgs = vec![json!({"role": "system", "content": "sys <think>\n".repeat(2000)})];
+        for i in 0..60 {
+            msgs.push(json!({"role": "user", "content": format!("turn {i}: <｜User｜> ｜DSML｜\nline two\n  indented\n").repeat(40)}));
+            msgs.push(json!({"role": "assistant", "content": format!("<｜ref｜>{i}<｜/ref｜> answer\n").repeat(30), "reasoning_content": "r"}));
+        }
+        msgs.push(json!({"role": "user", "content": "x\ny\n".repeat(150_000)}));
+        let (p, _) = encode_messages_prompt(&msgs, &o).unwrap();
+        assert!(p.text.len() > 512 << 10, "{}", p.text.len());
+        let one = tok.encode_controlled(&p.text, &p.spans, 1).unwrap();
+        for t in [2, 3, 8, 16] {
+            assert_eq!(tok.encode_controlled(&p.text, &p.spans, t).unwrap(), one, "{t} threads");
+        }
+        assert_eq!(tok.decode(&one), p.text);
     }
 
     #[test]

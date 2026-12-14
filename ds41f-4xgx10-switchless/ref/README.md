@@ -6,8 +6,9 @@ Reference material the engine is checked against.
   `LICENSE-deepseek`): `inference/` (model.py, kernel.py, convert.py, generate.py, engram.py, ...),
   `encoding/` (the chat encoding and its tests), `config.json`, `tokenizer_config.json`, and
   `techreport.txt`, the tech report's text. `encoding-1017/` is the same directory from the
-  DeepSeek-V4.1-Flash-1017 release (revision 1bae0e10), whose chat encoding `dsfront --encoding 1017`
-  follows.
+  DeepSeek-V4.1-Flash-1017 release (revision 1bae0e10; 08c8657f has the same files), whose chat encoding `dsfront --encoding 1017`
+  follows. `encoding-1214/` is the same from the DeepSeek-V4.1-Flash-1214 release (revision
+  8108c1f4), for `dsfront --encoding 1214`.
 - This project's: `torchref/` (a pure-torch kernel.py and a layer-streaming driver around model.py, for
   the golden data), `inventory.json` and `inventory.txt` (every checkpoint tensor, aggregated by layer,
   from `tools/st_inventory.py`), `ext/`.

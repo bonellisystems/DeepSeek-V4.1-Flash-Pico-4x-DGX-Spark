@@ -214,6 +214,8 @@ pub struct Tokenizer {
     added_norm: Trie,
     special: Vec<bool>,
     token_ids: HashMap<String, u32>,
+    /// the added tokens alone (tokenizer.json's added_tokens): what a control span may spell
+    added_ids: HashMap<String, u32>,
 }
 
 /// Per-thread memo of piece → ids.
@@ -261,6 +263,7 @@ impl Tokenizer {
             .unwrap_or(0) as usize;
         let mut id_bytes: Vec<Box<[u8]>> = vec![Box::new([]); max_id + 1];
         let mut token_ids = HashMap::new();
+        let mut added_ids = HashMap::new();
         for (s, &id) in &j.model.vocab {
             // Vocab strings are byte-level encoded; special strings stored in the vocab (ids 0-2)
             // are not, and are overwritten below by their added-token text.
@@ -275,6 +278,7 @@ impl Tokenizer {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
             token_ids.insert(t.content.clone(), t.id);
+            added_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
             } else {
@@ -296,7 +300,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids, added_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -334,6 +338,116 @@ impl Tokenizer {
             self.added_norm.split(seg, &mut emit, &mut |id| out_cell.borrow_mut().push(id));
         };
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
+    }
+
+    /// Encode `text` as ordinary text: no added token is cut out (1214's `_literal_tokenizer`, the
+    /// tokenizer with its added_tokens emptied), only pre-tokenisation and BPE.
+    pub fn encode_plain_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// 1214's tokenize_prompt: the control-token spans of a rendered prompt (byte ranges, in order,
+    /// not overlapping, each the text of an added token) become their ids, and the text between them
+    /// is encoded as ordinary text (`encode_plain_with`), so the spellings of special tokens in user
+    /// or tool text stay text. Long prompts are encoded on `threads` threads, cut only at span edges
+    /// and at the newlines `encode_parallel` cuts at.
+    pub fn encode_controlled(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Result<Vec<u32>, String> {
+        enum Seg {
+            Text(usize, usize),
+            Tok(u32),
+        }
+        let mut segs = Vec::with_capacity(2 * spans.len() + 1);
+        let mut cursor = 0;
+        for &(a, e) in spans {
+            if a < cursor || e <= a || e > text.len() || !text.is_char_boundary(a) || !text.is_char_boundary(e) {
+                return Err(format!("bad control span {a}..{e}"));
+            }
+            let id = *self.added_ids.get(&text[a..e]).ok_or_else(|| format!("the tokenizer does not define control token {:?}", &text[a..e]))?;
+            if a > cursor {
+                segs.push(Seg::Text(cursor, a));
+            }
+            segs.push(Seg::Tok(id));
+            cursor = e;
+        }
+        if cursor < text.len() {
+            segs.push(Seg::Text(cursor, text.len()));
+        }
+        const CHUNK: usize = 1 << 16;
+        let run = |segs: &[Seg], out: &mut Vec<u32>| {
+            let mut cache = Cache::default();
+            for s in segs {
+                match *s {
+                    Seg::Text(a, e) => self.encode_plain_with(&text[a..e], &mut cache, out),
+                    Seg::Tok(id) => out.push(id),
+                }
+            }
+        };
+        if text.len() < 2 * CHUNK || threads <= 1 {
+            let mut out = Vec::with_capacity(text.len() / 3 + 16);
+            run(&segs, &mut out);
+            return Ok(out);
+        }
+        // Split long text segments at safe newlines, then hand out runs of segments of about equal size.
+        let target = (text.len() / threads).max(CHUNK);
+        let b = text.as_bytes();
+        let mut fine = Vec::with_capacity(segs.len());
+        for s in segs {
+            match s {
+                Seg::Text(a, e) if e - a > target => {
+                    let mut start = a;
+                    let mut pos = a + target;
+                    while pos < e {
+                        let mut i = pos;
+                        let mut found = None;
+                        while i + 1 < e {
+                            if b[i] == b'\n' {
+                                let nb = b[i + 1];
+                                if !(matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80) {
+                                    found = Some(i + 1);
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                        match found {
+                            Some(c) => {
+                                fine.push(Seg::Text(start, c));
+                                start = c;
+                                pos = c + target;
+                            }
+                            None => break,
+                        }
+                    }
+                    fine.push(Seg::Text(start, e));
+                }
+                s => fine.push(s),
+            }
+        }
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut g0, mut bytes) = (0, 0);
+        for (i, s) in fine.iter().enumerate() {
+            bytes += match *s {
+                Seg::Text(a, e) => e - a,
+                Seg::Tok(_) => 8,
+            };
+            if bytes >= target {
+                groups.push(g0..i + 1);
+                g0 = i + 1;
+                bytes = 0;
+            }
+        }
+        if g0 < fine.len() {
+            groups.push(g0..fine.len());
+        }
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); groups.len()];
+        std::thread::scope(|sc| {
+            for (g, part) in groups.iter().zip(parts.iter_mut()) {
+                let segs = &fine[g.clone()];
+                let run = &run;
+                sc.spawn(move || run(segs, part));
+            }
+        });
+        Ok(parts.concat())
     }
 
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:

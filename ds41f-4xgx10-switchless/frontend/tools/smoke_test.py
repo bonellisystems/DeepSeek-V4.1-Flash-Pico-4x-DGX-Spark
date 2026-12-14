@@ -31,7 +31,15 @@ def conn():
     return http.client.HTTPConnection(BASE.hostname, BASE.port, timeout=60)
 
 
+MODEL = None  # the served model id, sent with every chat request (dsfront requires `model`)
+
+
+def with_model(body):
+    return dict(body, model=MODEL) if isinstance(body, dict) and MODEL and "model" not in body else body
+
+
 def request(method, path, body=None, key=KEY):
+    body = with_model(body)
     c = conn()
     headers = {"Content-Type": "application/json"}
     if key:
@@ -49,7 +57,7 @@ def request(method, path, body=None, key=KEY):
 def stream(body, read_events=None):
     """Streamed chat: (events, raw lines). Stops after read_events events if given (and drops the connection)."""
     c = conn()
-    c.request("POST", "/v1/chat/completions", body=json.dumps(dict(body, stream=True)),
+    c.request("POST", "/v1/chat/completions", body=json.dumps(dict(with_model(body), stream=True)),
               headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
     r = c.getresponse()
     assert r.status == 200, (r.status, r.read())
@@ -100,8 +108,10 @@ SYSTEM = {"role": "system", "content": "You are a coding agent. " + "Be careful.
 
 
 def main():
+    global MODEL
     s, b = request("GET", "/v1/models")
     check(s == 200 and b["data"][0]["id"], "models lists the served model")
+    MODEL = b["data"][0]["id"]
     s, b = request("GET", "/v1/models", key="wrong")
     check(s == 401, "a wrong key is rejected")
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, key=None)
@@ -180,6 +190,33 @@ def main():
     check(o2["content"] == "The tool returned: line one line two" and o2["finish"] == "stop", "answer after the tool result")
     cached = o2["usage"]["prompt_tokens_details"]["cached_tokens"]
     check(cached >= first_total - 1, f"tool-result turn reuses the whole previous turn (cached {cached} of {o2['usage']['prompt_tokens']}, previous turn {first_total})")
+
+    # parallel tool calls in one turn (two calls, one namespaced), streamed and not, then their results
+    ptools = TOOLS + [{"type": "function", "namespace": "web", "function": {"name": "search", "description": "Search the web",
+                       "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+    pmsgs = [SYSTEM, {"role": "user", "content": 'Both. MOCK_TOOL read {"path": "a.txt"} MOCK_TOOL web::search {"q": "x"}'}]
+    pbody = {"messages": pmsgs, "tools": ptools, "chat_template_kwargs": {"thinking": True}}
+    o = collect(stream(pbody))
+    calls = [o["calls"].get(i) for i in range(len(o["calls"]))]
+    check(o["finish"] == "tool_calls" and sorted(o["calls"]) == [0, 1] and calls[0]["name"] == "read" and calls[1]["name"] in ("search", "web::search")
+          and json.loads(calls[0]["arguments"]) == {"path": "a.txt"} and json.loads(calls[1]["arguments"]) == {"q": "x"}
+          and calls[0]["id"] != calls[1]["id"], f"two parallel calls streamed with indices 0 and 1: {calls}")
+    s, b = request("POST", "/v1/chat/completions", pbody)
+    m = b["choices"][0]["message"] if s == 200 else {}
+    tcs = m.get("tool_calls") or []
+    check(b["choices"][0]["finish_reason"] == "tool_calls" and [t["function"]["name"] for t in tcs][:1] == ["read"] and len(tcs) == 2
+          and m.get("content") in (None, "Calling the tools."), f"two parallel calls, not streamed: {tcs}")
+    ns = [t.get("namespace") for t in tcs]
+    check(ns in ([None, "web"], [None, None]) and (ns[1] != "web" or tcs[1]["function"]["name"] == "search"),
+          f"a namespaced call is reported as the encoding says (1017/1214: name and namespace apart): {ns}")
+    s, b1 = request("POST", "/v1/chat/completions", dict(pbody, parallel_tool_calls=False))
+    check(len(b1["choices"][0]["message"].get("tool_calls") or []) == 1, "parallel_tool_calls false keeps the first call only")
+    back = [{"id": t["id"], "type": "function", "function": t["function"], **({"namespace": t["namespace"]} if t.get("namespace") else {})} for t in tcs]
+    pmsgs2 = pmsgs + [{"role": "assistant", "content": m.get("content"), "reasoning_content": m.get("reasoning_content"), "tool_calls": back}] + \
+        [{"role": "tool", "tool_call_id": t["id"], "content": f"result {i}"} for i, t in reversed(list(enumerate(tcs)))]
+    s, b2 = request("POST", "/v1/chat/completions", dict(pbody, messages=pmsgs2))
+    check(s == 200 and b2["choices"][0]["message"]["content"].startswith("The tool returned: result 0"),
+          "the results of parallel calls, sent back out of order, are put in call order")
 
     # stop strings, max_tokens, loop guard
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello stopword here"}], "stop": ["stopword"]})

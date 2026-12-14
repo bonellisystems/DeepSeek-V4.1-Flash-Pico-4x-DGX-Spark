@@ -2321,11 +2321,37 @@ agent's log.
     each change above to its usual suite.
   - **V4.1**: still 0 mismatches, both on the suite above and on a fresh one from `ENC=ref/encoding`.
   - **Not checked**: the SGLang path, since the kit has no 1017 encoding.
+- **DeepSeek-V4.1-Flash-1214's encoding** (2026-12-14), `dsfront serve --encoding 1214`. The
+  checkpoint (`deepseek-ai/DeepSeek-V4.1-Flash-1214` @ 8108c1f4) has the same config.json,
+  tokenizer.json and tokenizer_config.json as 1017. Its encoding.py (ref/encoding-1214) renders the
+  same text as 1017's: the two give identical prompts and parses on the whole 1017 suite, the only
+  differences being two cases where 1214 now raises (a truthy non-string assistant `content` or
+  `reasoning_content`). What changed is tokenisation: the prompt is a `_Prompt` that carries the
+  template's control-token spans, and `tokenize_prompt` encodes only those as special ids, with every
+  other stretch through the tokenizer with its added tokens emptied. So `<think>`, `<｜User｜>`, `｜DSML｜`
+  and the like typed in system, user or tool text, tool schemas, tool names or the response format are
+  ordinary text; assistant content, reasoning and tool-call argument keys and values keep only the
+  eight grounding markers (`<｜ref｜>`, `<｜box｜>`, `<｜point｜>`, `<｜polygon｜>` and their closers); an
+  image part's placeholder keeps its id. dsfront renders a `Prompt` (text and byte spans) and, under
+  1214, tokenises with `Tokenizer::encode_controlled`; session reuse cuts only at span edges, and a
+  tool_choice prefill's DSML markers are spans. The chat template's changes (a tool message's blocks
+  kept as blocks, an assistant's `content_blocks`, the placeholder check in tool results) bring the
+  Jinja template in line with encoding.py, which the port already follows. The parsers are unchanged:
+  the release's "parallel tool calls" are the same `<｜DSML｜ calls>` block with several invokes, which
+  the strict and streaming parsers already handle (unit tests and smoke_test.py cover them).
+  - **1214**: 0 mismatches on 6,337 encode cases (716 raise): prompt text, image records, control
+    spans (5,621 cases) and token ids against `tokenize_prompt` with the shipped tokenizer.json (5,621
+    cases); 4,015 parse cases (1,259 raise) match the strict parser. The streaming parser differs on 6
+    malformed completions the strict one accepts (a tool name holding `">\n\n\n<｜DSML｜ invoke name="`, a
+    value holding `</｜DSML｜ invoke>`), the same kind as on the 1017 (2) and V4.1 (8) suites, where the
+    counts are unchanged from before.
+  - **1017 and V4.1**: unchanged: the same results before and after on their suites.
 
 ```
 dsfront tokcheck ~/dsgb10-data/frontend/tok_corpus.jsonl  # also tok_fuzz and tok_sweep: tools/gen_tokenizer_cases.py
 dsfront enccheck ~/dsgb10-data/frontend/enc_cases.jsonl   # tools/gen_encoding_cases.py
 dsfront enccheck ~/dsgb10-data/enc1017/1017/enc_cases.jsonl --encoding 1017   # ENC=ref/encoding-1017
+dsfront enccheck enc1214/enc_cases.jsonl --encoding 1214 --tokenizer tokenizer.json   # ENC=ref/encoding-1214 TOKENIZER=...
 dsfront tokbench FILE                                     # tok/s at 1, 4 and 16 threads
 frontend/tools/fe_bench.py http://127.0.0.1:PORT KEYFILE  # against the mock engine, as above
 ```
