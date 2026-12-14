@@ -95,6 +95,8 @@ Builds `dsgb10_rank`, `dsw_convert`, `engram_pack`, `ring_test` (CUDA 13 `sm_121
 ./prepare-weights.sh --abliterated
 ```
 
+For `deepseek-ai/DeepSeek-V4.1-Flash-1214` (official only), set `CKPT_REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214`, `MODEL_NAME=DeepSeek-V4.1-Flash-1214` and `FRONT_ENCODING=1214` in `.env` before running `./prepare-weights.sh --official`; the defaults stay on 1017.
+
 This downloads the checkpoint, builds `rank0.dsw`–`rank3.dsw` (~72 GiB each), packs Engram shards (`engram-l1/l14`), installs `cfmlp_wave12.bin` + `cfmlp_cml.bin`, generates `$HOME/api-key` if absent, and distributes rank shards to ranks 1–3 over the 200G ring.
 
 ### 4. Enable ConnectX-7 Hardware ASIC Hairpin (Recommended, Lossless)

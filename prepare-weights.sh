@@ -1,6 +1,8 @@
 #!/bin/bash
 # Download DeepSeek-V4.1-Flash-1017 (official or Keys abliterated wo_b L10-35 overlay),
 # convert into per-rank .dsw files, pack Engram tables, and distribute across all 4 DGX Sparks.
+# CKPT_REPO / CKPT_REVISION pick another checkpoint, e.g. CKPT_REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
+# (official only; serve it with MODEL_NAME=DeepSeek-V4.1-Flash-1214 FRONT_ENCODING=1214).
 #
 # Usage (from rank 0 after ./build.sh):
 #   ./prepare-weights.sh [--official | --abliterated] [--skip-distribute]
@@ -22,6 +24,14 @@ while [ $# -gt 0 ]; do
 done
 
 DATA_DIR="${DATA_DIR:-$HOME/dsgb10}"
+DEFAULT_CKPT_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1017"
+CKPT_REPO="${CKPT_REPO:-$DEFAULT_CKPT_REPO}"
+CKPT_REVISION="${CKPT_REVISION:-}"
+CKPT_ID="$CKPT_REPO${CKPT_REVISION:+@$CKPT_REVISION}"
+if [ "$VARIANT" = "abliterated" ] && [ "$CKPT_REPO" != "$DEFAULT_CKPT_REPO" ]; then
+  echo "ERROR: the Keys abliterated overlay is 1017's wo_b; use --official with CKPT_REPO=$CKPT_REPO"
+  exit 1
+fi
 FLEET_CONF="${FLEET_CONF:-$ROOT/fleet.conf}"
 if [ ! -f "$FLEET_CONF" ]; then
   echo "ERROR: $FLEET_CONF not found. Copy fleet.conf.example -> fleet.conf first."
@@ -43,11 +53,22 @@ OFFICIAL_DIR="$DATA_DIR/ckpt-official"
 mkdir -p "$DATA_DIR/weights" "$DATA_DIR/engram-src" "$DATA_DIR/engram" \
          "$DATA_DIR/spill" "$DATA_DIR/logs" "$DATA_DIR/service" "$DATA_DIR/bin"
 
-echo "=== [1/4] Downloading deepseek-ai/DeepSeek-V4.1-Flash-1017 ==="
+# Existing rank*.dsw and Engram tables are reused below, so they must come from this checkpoint.
+# Each directory records its checkpoint in CHECKPOINT; one without it predates CKPT_REPO (1017).
+for d in "$DATA_DIR/weights" "$DATA_DIR/engram-src"; do
+  have="$(cat "$d/CHECKPOINT" 2>/dev/null || echo "$DEFAULT_CKPT_REPO")"
+  if [ "$have" != "$CKPT_ID" ] && { compgen -G "$d/rank*.dsw" || compgen -G "$d/engram*.bin"; } >/dev/null; then
+    echo "ERROR: $d holds files converted from $have, not $CKPT_ID; move them aside first"
+    exit 1
+  fi
+  echo "$CKPT_ID" > "$d/CHECKPOINT"
+done
+
+echo "=== [1/4] Downloading $CKPT_ID ==="
 if [ "$(basename "$HF_BIN")" = "hf" ]; then
-  "$HF_BIN" download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir "$OFFICIAL_DIR"
+  "$HF_BIN" download "$CKPT_REPO" ${CKPT_REVISION:+--revision "$CKPT_REVISION"} --local-dir "$OFFICIAL_DIR"
 else
-  "$HF_BIN" download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir "$OFFICIAL_DIR"
+  "$HF_BIN" download "$CKPT_REPO" ${CKPT_REVISION:+--revision "$CKPT_REVISION"} --local-dir "$OFFICIAL_DIR"
 fi
 
 CKPT_FOR_CONVERT="$OFFICIAL_DIR"
