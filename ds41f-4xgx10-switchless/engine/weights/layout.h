@@ -1,6 +1,8 @@
 // Host-side reference of the tiled layouts (dsw.h Layout, engine/kernels/README.md "Weight layouts"),
 // written from the README's formulas and independent of the kernels' dsk::tile_fp8 / dsk::tile_fp4,
-// which dsw_convert uses. dsw_verify un-tiles with these; dsw_kcheck checks them against the kernels.
+// which dsw_convert uses on a GPU. dsw_verify un-tiles with these, and dsw_convert tiles with them when
+// it has no GPU; dsw_kcheck checks them against the kernels, tests/tile_test.cpp against the kernels'
+// index arithmetic for every shape the plan tiles.
 #pragma once
 #include <cstdint>
 #include <cstring>

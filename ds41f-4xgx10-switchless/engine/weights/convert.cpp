@@ -1,13 +1,18 @@
 // dsw_convert: cut one rank's weight file out of the safetensors checkpoint.
 //
-//   dsw_convert --ckpt DIR --rank R --out FILE [--world 4] [--threads 8] [--mem-gib 6]
+//   dsw_convert --ckpt DIR --rank R --out FILE [--world 4] [--threads 8] [--mem-gib 6] [--cpu-tile]
 //   dsw_convert --ckpt DIR --rank R --plan         print the partition and sizes only
 //
 // Reads with O_DIRECT (no page-cache build-up), one output tensor per task, bounded memory, and
 // writes FILE.tmp with O_DIRECT, renaming it to FILE once the TOC and header are in place. Tensors
 // with a tiled layout are tiled on the GPU by the kernels' own dsk::tile_fp8 / dsk::tile_fp4, so the
-// file holds exactly what those kernels were tested on.
+// file holds exactly what those kernels were tested on. Without a GPU (a build without CUDA, no CUDA
+// device, or --cpu-tile / DSW_CPU_TILE=1) they are tiled on the CPU by layout.h's retile, which gives
+// the same bytes: dsw_kcheck checks the two against each other on a Spark, and tests/tile_test.cpp on
+// any machine, for every tensor shape the converter tiles. --mem-gib then also covers the CPU's copy.
+#ifndef DSGB10_NO_CUDA
 #include <cuda_runtime.h>
+#endif
 #include <sys/statvfs.h>
 
 #include <atomic>
@@ -18,7 +23,9 @@
 #include <mutex>
 #include <thread>
 
+#ifndef DSGB10_NO_CUDA
 #include "kernels/dsk.h"
+#endif
 #include "weights/io.h"
 #include "weights/layout.h"
 #include "weights/plan.h"
@@ -56,11 +63,28 @@ TileGeom geom_of(const OutTensor& o) {
   return g;
 }
 
+#ifdef DSGB10_NO_CUDA
+constexpr bool kWithCuda = false;
+struct GpuTiler {  // built without CUDA (DSGB10_WEIGHT_TOOLS_ONLY): never used
+  static bool available() { return false; }
+  void init(const std::vector<OutTensor>&) {}
+  void run(const OutTensor&, uint8_t*) { die("built without CUDA"); }
+};
+#else
+constexpr bool kWithCuda = true;
 // Tiles tensors in place, one at a time, through fixed device buffers: big ones for L1/L2 weights and
 // L3 values, small ones for L3 scales. tile_fp4 always takes values and scales together; a tensor of
 // one kind runs with whatever the other kind's buffers hold and that half of the output is dropped.
 class GpuTiler {
  public:
+  // False when the driver finds no CUDA device (or there is no driver); other CUDA errors stop here.
+  static bool available() {
+    int n = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e == cudaErrorNoDevice || e == cudaErrorInsufficientDriver) return false;
+    CUDA_CHECK(e);
+    return n > 0;
+  }
   void init(const std::vector<OutTensor>& ts) {
     uint64_t big = 0, small = 0;
     for (auto& o : ts) {
@@ -105,6 +129,13 @@ class GpuTiler {
   cudaStream_t st_ = nullptr;
   uint8_t *a_ = nullptr, *b_ = nullptr, *sa_ = nullptr, *sb_ = nullptr;
 };
+#endif
+
+// Tiles one tensor in place on the CPU, in the worker that read it, through `tmp` (o.bytes of it).
+void cpu_tile(const OutTensor& o, uint8_t* host, uint8_t* tmp) {
+  retile(o.layout, o.dtype, geom_of(o), host, tmp, /*untile=*/false);
+  std::memcpy(host, tmp, o.bytes);
+}
 
 bool ends_with(const std::string& s, const char* suffix) {
   size_t n = std::strlen(suffix);
@@ -169,7 +200,7 @@ int main(int argc, char** argv) {
   std::string ckpt, out, only;
   int rank = -1, world = 4, threads = 8;
   double mem_gib = 6;
-  bool plan_only = false, coverage = true;
+  bool plan_only = false, coverage = true, cpu_tile_asked = false;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> std::string {
@@ -185,10 +216,13 @@ int main(int argc, char** argv) {
     else if (a == "--plan") plan_only = true;
     else if (a == "--no-coverage") coverage = false;
     else if (a == "--only") only = next();
+    else if (a == "--cpu-tile") cpu_tile_asked = true;
     else die("unknown argument %s", a.c_str());
   }
   if (ckpt.empty() || rank < 0 || (!plan_only && out.empty()))
-    die("usage: dsw_convert --ckpt DIR --rank R (--out FILE | --plan) [--world 4] [--threads 8] [--mem-gib 6]");
+    die("usage: dsw_convert --ckpt DIR --rank R (--out FILE | --plan) [--world 4] [--threads 8] [--mem-gib 6] "
+        "[--cpu-tile]");
+  if (const char* e = std::getenv("DSW_CPU_TILE"); e && *e && std::strcmp(e, "0") != 0) cpu_tile_asked = true;
 
   double t0 = now_s();
   Checkpoint ck = Checkpoint::open(ckpt);
@@ -209,8 +243,14 @@ int main(int argc, char** argv) {
   if (plan_only) return 0;
 
   // CUDA first: it can fail to start once the page cache has filled memory (docs/findings.md)
+  const bool any_tiled = std::any_of(plan.tensors.begin(), plan.tensors.end(),
+                                     [](const OutTensor& o) { return o.layout != Layout::Natural; });
+  const char* cpu_why = !kWithCuda ? "built without CUDA" : cpu_tile_asked ? "--cpu-tile or DSW_CPU_TILE" : nullptr;
+  if (any_tiled && !cpu_why && !GpuTiler::available()) cpu_why = "no CUDA device";
+  const bool on_cpu = any_tiled && cpu_why;
   GpuTiler tiler;
-  tiler.init(plan.tensors);
+  if (!on_cpu) tiler.init(plan.tensors);
+  else std::printf("tiling on the CPU with layout.h (%s)\n", cpu_why);
 
   std::string dir = out.substr(0, out.find_last_of('/') + 1);
   struct statvfs sv;
@@ -228,7 +268,8 @@ int main(int argc, char** argv) {
 
   uint64_t largest = 0;
   for (auto& o : plan.tensors) largest = std::max(largest, align_up(o.bytes));
-  Budget budget{.left = std::max<uint64_t>(uint64_t(mem_gib * 1073741824.0), largest)};
+  // on the CPU a tiled tensor needs a second buffer of its size
+  Budget budget{.left = std::max<uint64_t>(uint64_t(mem_gib * 1073741824.0), on_cpu ? 2 * largest : largest)};
   std::vector<uint32_t> crc(plan.tensors.size());
   std::atomic<size_t> next{0}, done{0}, woa_scales{0};
   std::atomic<uint64_t> written{0}, tiled{0};
@@ -241,7 +282,8 @@ int main(int argc, char** argv) {
     for (size_t i; (i = next.fetch_add(1)) < plan.tensors.size();) {
       const OutTensor& o = plan.tensors[i];
       uint64_t padded = align_up(o.bytes);
-      budget.take(padded);
+      const uint64_t need = on_cpu && o.layout != Layout::Natural ? 2 * padded : padded;
+      budget.take(need);
       {
         AlignedBuf b(padded);
         std::memset(b.p + o.bytes, 0, padded - o.bytes);
@@ -256,13 +298,18 @@ int main(int argc, char** argv) {
           woa_scales++;
         }
         if (o.layout != Layout::Natural) {
-          tiler.run(o, b.p);
+          if (on_cpu) {
+            AlignedBuf t(o.bytes);
+            cpu_tile(o, b.p, t.p);
+          } else {
+            tiler.run(o, b.p);
+          }
           tiled += o.bytes;
         }
         crc[i] = crc32c(b.p, o.bytes);
         pwrite_all(ofd, b.p, padded, o.offset);
       }
-      budget.give(padded);
+      budget.give(need);
       uint64_t w = written.fetch_add(padded) + padded;
       size_t d = done.fetch_add(1) + 1;
       if (d % 100 == 0 || d == plan.tensors.size()) {
@@ -280,7 +327,7 @@ int main(int argc, char** argv) {
   if (woa_scales)
     std::printf("wo_a: %zu scale tensors, largest scale byte %d (limit %u)\n", size_t(woa_scales), woa_max.load(),
                 kWoaMaxScale);
-  std::printf("tiled on the GPU: %.2f GiB\n", tiled / 1073741824.0);
+  std::printf("tiled on the %s: %.2f GiB\n", cpu_why ? "CPU" : "GPU", tiled / 1073741824.0);
 
   // TOC, then the header last: until it is written the file has no magic
   std::vector<TocEntry> toc(plan.tensors.size());

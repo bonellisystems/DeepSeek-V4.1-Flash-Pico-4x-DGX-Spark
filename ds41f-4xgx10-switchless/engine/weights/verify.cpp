@@ -6,7 +6,8 @@
 // world, source shape, stacking, segments) is turned back into source rows and columns here, so a
 // slicing bug in the converter or a TOC that misdescribes its data both show up as mismatches.
 // Tiled tensors are un-tiled first with layout.h, the host implementation of the README's formulas
-// (the converter tiles with the kernels' own GPU functions instead). It also checks every CRC, that
+// (the converter tiles with the kernels' own GPU functions instead, or with layout.h when it has no
+// GPU, in which case the layout itself rests on dsw_tile_test and dsw_kcheck). It also checks every CRC, that
 // padding is zero, that every checkpoint tensor of the text model is referenced exactly once, and
 // that every wo_a scale byte is <= 134.
 #include <atomic>

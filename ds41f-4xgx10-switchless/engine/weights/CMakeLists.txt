@@ -1,6 +1,10 @@
 # Per-rank weight files: partition plan, converter (tiles on the GPU with engine/kernels' own
 # functions), verifier (host only), the device loader and the kernel cross-check.
-find_package(CUDAToolkit REQUIRED)
+# With DSGB10_WEIGHT_TOOLS_ONLY (top-level CMakeLists.txt) only the host part is built, without CUDA:
+# dsw_convert then tiles on the CPU with layout.h.
+if(NOT DSGB10_WEIGHT_TOOLS_ONLY)
+  find_package(CUDAToolkit REQUIRED)
+endif()
 find_package(Threads REQUIRED)
 
 add_library(dsw_host STATIC safetensors.cpp plan.cpp)
@@ -8,10 +12,22 @@ target_include_directories(dsw_host PUBLIC ${CMAKE_SOURCE_DIR} ${CUDAToolkit_INC
 target_link_libraries(dsw_host PUBLIC Threads::Threads)
 
 add_executable(dsw_convert convert.cpp)
-target_link_libraries(dsw_convert PRIVATE dsw_host dsk_kernels CUDA::cudart_static)
+target_link_libraries(dsw_convert PRIVATE dsw_host)
 
 add_executable(dsw_verify verify.cpp)
 target_link_libraries(dsw_verify PRIVATE dsw_host)
+
+# host only: the CRC32C implementations agree (tests/crc_test.cpp); CPU tiling gives the GPU's bytes for
+# every shape the plan tiles (tests/tile_test.cpp)
+add_executable(dsw_crc_test tests/crc_test.cpp)
+target_link_libraries(dsw_crc_test PRIVATE dsw_host)
+add_executable(dsw_tile_test tests/tile_test.cpp)
+target_link_libraries(dsw_tile_test PRIVATE dsw_host)
+
+if(DSGB10_WEIGHT_TOOLS_ONLY)
+  return()
+endif()
+target_link_libraries(dsw_convert PRIVATE dsk_kernels CUDA::cudart_static)
 
 add_library(dsw_loader STATIC loader.cpp)
 target_link_libraries(dsw_loader PUBLIC dsw_host CUDA::cudart_static)

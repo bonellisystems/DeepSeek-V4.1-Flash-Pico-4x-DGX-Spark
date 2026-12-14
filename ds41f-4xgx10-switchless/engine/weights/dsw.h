@@ -64,7 +64,8 @@ inline const char* kind_name(SliceKind k) {
 
 // How a tensor's bytes are arranged (TocEntry::layout). `shape` always stays the natural, logical
 // shape. The tiled layouts are the ones engine/kernels reads (engine/kernels/README.md, "Weight
-// layouts"); dsw_convert produces them with the kernels' own dsk::tile_fp8 / dsk::tile_fp4.
+// layouts"); dsw_convert produces them with the kernels' own dsk::tile_fp8 / dsk::tile_fp4, or without
+// a GPU with layout.h's retile, which gives the same bytes (tests/tile_test.cpp).
 enum class Layout : uint32_t {
   Natural = 0,  // row-major, as in the checkpoint
   // FP8 e4m3 [N][K], N % 8 == 0, K % 64 == 0: [N/8][K/64][8 rows][64 B], i.e. byte (n, k) at

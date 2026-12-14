@@ -1,4 +1,9 @@
 # Engram: hashing, the NVMe row store (io_uring, raw syscalls) and its tools. Host only.
+if(DSGB10_WEIGHT_TOOLS_ONLY)  # just the packer, without CUDA (top-level CMakeLists.txt)
+  add_executable(engram_pack tools/pack.cpp)
+  target_link_libraries(engram_pack PRIVATE dsw_host)
+  return()
+endif()
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 
