@@ -4,6 +4,13 @@
 #
 # Usage (from rank 0 after ./build.sh):
 #   ./prepare-weights.sh [--official | --abliterated] [--skip-distribute]
+#
+# Or on another Linux box (x86_64 too, no GPU or CUDA needed) while the Sparks keep serving: build just
+# the weight tools into the same place,
+#   cmake -S ds41f-4xgx10-switchless/engine -B ds41f-4xgx10-switchless/engine/build -DDSGB10_WEIGHT_TOOLS_ONLY=ON
+#   cmake --build ds41f-4xgx10-switchless/engine/build -j
+# run ./prepare-weights.sh --skip-distribute (no fleet.conf needed), and copy each rank's files to its
+# Spark: ds41f-4xgx10-switchless/docs/layout.md#converting-on-another-machine.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -23,15 +30,17 @@ done
 
 DATA_DIR="${DATA_DIR:-$HOME/dsgb10}"
 FLEET_CONF="${FLEET_CONF:-$ROOT/fleet.conf}"
-if [ ! -f "$FLEET_CONF" ]; then
-  echo "ERROR: $FLEET_CONF not found. Copy fleet.conf.example -> fleet.conf first."
-  exit 1
+if [ "$SKIP_DISTRIBUTE" -eq 0 ]; then  # the fleet file is only needed to distribute
+  if [ ! -f "$FLEET_CONF" ]; then
+    echo "ERROR: $FLEET_CONF not found. Copy fleet.conf.example -> fleet.conf first."
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  source "$FLEET_CONF"
 fi
-# shellcheck disable=SC1090
-source "$FLEET_CONF"
 
-test -x "$SRC/engine/build/weights/dsw_convert" || { echo "Run ./build.sh first"; exit 1; }
-test -x "$SRC/engine/build/engram/engram_pack" || { echo "Run ./build.sh first"; exit 1; }
+test -x "$SRC/engine/build/weights/dsw_convert" || { echo "Run ./build.sh first (or the weight-tools-only build above)"; exit 1; }
+test -x "$SRC/engine/build/engram/engram_pack" || { echo "Run ./build.sh first (or the weight-tools-only build above)"; exit 1; }
 
 HF_BIN="$(command -v hf || command -v huggingface-cli || true)"
 if [ -z "$HF_BIN" ]; then

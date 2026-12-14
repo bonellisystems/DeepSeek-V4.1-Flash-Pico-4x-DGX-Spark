@@ -137,6 +137,13 @@ indexer `wk`, Engram `wkv`, mHC) stays natural, as do lookups (`embed`, Markov `
 with `engine/weights/layout.h`, a host implementation written from the README's formulas, so the
 two directions are independent code. `dsw_kcheck` connects them to the kernels; see below.
 
+Without a GPU (a build without CUDA, a box with no CUDA device, or `--cpu-tile`), the converter
+tiles on the CPU with `layout.h`'s `retile` instead, in each worker thread. The bytes are the same:
+`dsw_tile_test` runs both tilings on random data for every shape the plan tiles and compares them
+(below), and `dsw_kcheck` compares `layout.h` with the compiled kernels on a Spark. For a file tiled
+this way, `dsw_verify`'s un-tiling is the same code run backwards, so it checks the slicing, CRCs and
+coverage but not the layout itself; that rests on those two tests.
+
 ### Settled since version 1
 
 - **Compressor:** split by output, rows [128r, +128) of each [512, 5120] (the attention line).
@@ -232,13 +239,17 @@ The other checks also passed:
 ## Tools
 
 Build with `cmake -S engine -B engine/build && cmake --build engine/build -j`. The workers run copies
-in `~/dsgb10/bin/`, rank 0 in `/data/dsgb10/bin/`. `dsw_convert` needs the GPU, for the tiling.
+in `~/dsgb10/bin/`, rank 0 in `/data/dsgb10/bin/`. `dsw_convert` tiles on the GPU when it has one and
+on the CPU otherwise. `-DDSGB10_WEIGHT_TOOLS_ONLY=ON` builds just `dsw_convert`, `dsw_verify`,
+`engram_pack`, `dsw_crc_test` and `dsw_tile_test`, with no CUDA toolkit, on any Linux box
+([below](#converting-on-another-machine)).
 
 ```bash
 # the partition, sizes and layouts, from the checkpoint headers only (also runs the cross-rank coverage check)
 dsw_convert --ckpt DIR --rank R --plan
-# convert (O_DIRECT reads and writes, 8 threads, ≤ 6 GiB of host buffers and ~1.2 GB on the GPU)
-dsw_convert --ckpt DIR --rank R --out FILE [--threads 8] [--mem-gib 6]
+# convert (O_DIRECT reads and writes, 8 threads, ≤ 6 GiB of host buffers and ~1.2 GB on the GPU);
+# --cpu-tile (or DSW_CPU_TILE=1) tiles on the CPU even with a GPU, the same bytes, within --mem-gib
+dsw_convert --ckpt DIR --rank R --out FILE [--threads 8] [--mem-gib 6] [--cpu-tile]
 # un-tile and compare every byte against the checkpoint, check CRCs, padding and the wo_a scales,
 # and check every text-model tensor is referenced exactly once
 dsw_verify --ckpt DIR --file FILE
@@ -246,6 +257,11 @@ dsw_verify --ckpt DIR --file FILE
 dsw_load FILE [--threads 4] [--chunk-mib 64] [--limit-gib G] [--only SUBSTR] [--verify-crc] [--rank R]
 # rank 0 only: the kernels' tiling and GEMVs against the kernel tests' reference data (~/dsgb10-data/kerneltests)
 dsw_kcheck FILE [REFDIR]
+# host only, any machine: the CRC32C in use (ARMv8, SSE4.2 or portable) against the check values and
+# a bit-at-a-time reference; the CPU tiling against the GPU kernels' index arithmetic for every tiled
+# shape of the plan (built in for DeepSeek-V4.1-Flash, or from DIR's headers)
+dsw_crc_test
+dsw_tile_test [--ckpt DIR]
 # print the TOC (standard library only); --replicated for cross-rank CRC comparison
 python3 engine/weights/toc.py FILE [--replicated]
 # a third check with torch slicing and torch un-tiling, in the canary-roce image
@@ -270,7 +286,8 @@ checks it).
    permutes. It also confirms that `wq_b`, `wo_a`, `wo_b`, `attn_sink` and `head` are cut along the
    dims the reference's `convert.py` uses.
 4. **`dsw_kcheck`** shows that the kernels' own tiling functions produce the file's bytes and that the
-   kernels compute the reference outputs from the file.
+   kernels compute the reference outputs from the file. **`dsw_tile_test`** shows, on any machine,
+   that the CPU tiling equals the kernels' for every shape the plan tiles.
 5. **CRCs of replicated tensors are identical across the four files.** This shows the four boxes
    cut from the same checkpoint.
 6. **`dsw_load --verify-crc`** checks the device copy of every tensor.
@@ -439,3 +456,58 @@ its own rank instead, which skips the copy. Their NVMe makes this fast: the vari
 22–33 s to convert and 35–45 s to verify there, and the official files verified in 38 s.
 
 The engine on these files: [engine.md § The official checkpoint's weights](engine.md#the-official-checkpoints-weights-2026-10-13).
+
+## Converting on another machine
+
+The Sparks need not stop serving while a new checkpoint is converted. `dsw_convert`, `dsw_verify` and
+`engram_pack` build without CUDA on any Linux machine, x86_64 included, and write the same bytes a
+Spark does, apart from the header's `created` time (and `source`, if the checkpoint's path differs):
+the CRC32C is the same function in ARMv8, SSE4.2 or portable code (`dsw_crc_test`), and the tiling is
+done on the CPU with `layout.h`, which gives the kernels' bytes (`dsw_tile_test`, `dsw_kcheck`). The
+box needs room for the checkpoint and 4 × 72.4 GiB of rank files plus 8 × 23.6 GiB of Engram shards.
+
+```bash
+# on the conversion box, from the repository's root; no GPU or CUDA toolkit needed
+E=ds41f-4xgx10-switchless/engine
+cmake -S $E -B $E/build -DDSGB10_WEIGHT_TOOLS_ONLY=ON && cmake --build $E/build -j
+B=$E/build/weights CKPT=/data/DeepSeek-V4.1-Flash OUT=/data/dsgb10-out
+$B/dsw_crc_test && $B/dsw_tile_test --ckpt $CKPT     # this build's CRC32C; CPU tiling for this plan's shapes
+mkdir -p $OUT/weights $OUT/engram
+for r in 0 1 2 3; do
+  $B/dsw_convert --ckpt $CKPT --rank $r --out $OUT/weights/rank$r.dsw --threads 4 --mem-gib 8
+  $B/dsw_verify --ckpt $CKPT --file $OUT/weights/rank$r.dsw --threads 8
+  $E/build/engram/engram_pack $CKPT $OUT/engram $r
+done
+python3 $E/engram/py/make_hashmap_stdlib.py $CKPT $OUT/engram/engram_hashmap.bin
+(cd $OUT/weights && sha256sum rank*.dsw > SHA256SUMS) && (cd $OUT/engram && sha256sum engram*.bin > SHA256SUMS)
+```
+
+`./prepare-weights.sh --skip-distribute` does the download and the same conversion into `DATA_DIR`
+(without the tests and `dsw_verify`) once the tools are built into `engine/build` this way.
+
+Then copy each rank's files to its box, where the fleet file's `RANK<r>_WEIGHTS`, `RANK<r>_ENGRAM` and
+`RANK<r>_HASHMAP` say, and check them on arrival. `oflag=nocache` keeps the copy out of a serving
+box's page cache:
+
+```bash
+# rank r's box is $W; send FILE DIR copies FILE into DIR on $W and checks its sha256 there
+send() {
+  local f want got
+  f=$(basename $1)
+  want=$(grep " $f\$" $(dirname $1)/SHA256SUMS | cut -d' ' -f1)
+  dd if=$1 bs=16M status=none | ssh $W "dd of=$2/$f.part bs=16M iflag=fullblock oflag=nocache conv=fsync status=none && mv $2/$f.part $2/$f"
+  got=$(ssh $W "nice -n 19 ionice -c3 dd if=$2/$f bs=16M iflag=nocache status=none | sha256sum | cut -d' ' -f1")
+  [ "$got" = "$want" ] && echo "ok $f" || echo "SHA256 MISMATCH $f"
+}
+send $OUT/weights/rank$r.dsw dsgb10/weights
+for f in engram-l1-r${r}of4.bin engram-l14-r${r}of4.bin engram_hashmap.bin; do send $OUT/engram/$f dsgb10/engram; done
+```
+
+`dsw_load --verify-crc` and `dsw_kcheck` use the GPU, so they wait until the old model is stopped for
+the switch; the engine itself checks each file's header and rank when it starts.
+
+Measured on a 32-core x86_64 box with NVMe, converting DeepSeek-V4.1-Flash-1214 (2026-12-14, with a
+prototype of this build): 50–54 s a rank to convert (`--threads 4`), 97–163 s a rank for
+`dsw_verify --threads 4` (0 bad on all four), 66–95 s a rank for `engram_pack`. Every file's sha256
+matched on its Spark after the copy. The same build's four 1017 rank files were the Sparks' own
+files byte for byte, apart from `created`.

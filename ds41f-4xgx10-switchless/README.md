@@ -403,8 +403,9 @@ header gives the commands) checks it end to end against `dsfront mock-engine`, w
 `deepseek-ai/DeepSeek-V4.1-Flash` at `fb2764a5`, has the same 96,085 tensors and gives the same conversion
 plan for every rank (`dsw_convert --plan`, 2026-10-13). Each box needs:
 
-- its rank's weight file, 72.4 GiB, made by `dsw_convert`, which needs the GPU
-  ([docs/layout.md](docs/layout.md#tools));
+- its rank's weight file, 72.4 GiB, made by `dsw_convert`, on a Spark's GPU or on the CPU of any
+  Linux box ([docs/layout.md](docs/layout.md#tools),
+  [§ Converting on another machine](docs/layout.md#converting-on-another-machine));
 - its rank's two Engram shards, `engram-l1-r<r>of4.bin` and `engram-l14-r<r>of4.bin`, 23.6 GiB each, made
   from the checkpoint by `engram_pack` (engine/engram/tools/pack.cpp): byte for byte the shards of the
   MiaAI kit's [`scripts/pack_engram.py`](https://github.com/MiaAI-Lab/DeepSeek-v4.1-Flash-DGX-Sparks/blob/main/scripts/pack_engram.py)

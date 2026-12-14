@@ -97,6 +97,16 @@ Builds `dsgb10_rank`, `dsw_convert`, `engram_pack`, `ring_test` (CUDA 13 `sm_121
 
 This downloads the checkpoint, builds `rank0.dsw`–`rank3.dsw` (~72 GiB each), packs Engram shards (`engram-l1/l14`), installs `cfmlp_wave12.bin` + `cfmlp_cml.bin`, generates `$HOME/api-key` if absent, and distributes rank shards to ranks 1–3 over the 200G ring.
 
+**Converting on another machine while the Sparks serve.** `dsw_convert`, `dsw_verify` and `engram_pack` also build without CUDA on any Linux box, x86_64 included, and write the same bytes (without a GPU, the converter tiles on the CPU):
+
+```bash
+cmake -S ds41f-4xgx10-switchless/engine -B ds41f-4xgx10-switchless/engine/build -DDSGB10_WEIGHT_TOOLS_ONLY=ON
+cmake --build ds41f-4xgx10-switchless/engine/build -j
+./prepare-weights.sh --skip-distribute      # download + convert + pack into DATA_DIR; no fleet.conf needed
+```
+
+Then copy each rank's `.dsw`, its two Engram shards and `engram_hashmap.bin` to its Spark and check their sha256 there. [docs/layout.md § Converting on another machine](ds41f-4xgx10-switchless/docs/layout.md#converting-on-another-machine) has the commands, checks and timings.
+
 ### 4. Enable ConnectX-7 Hardware ASIC Hairpin (Recommended, Lossless)
 
 Auto-discover all 16 ConnectX-7 MACs & ring IPs from `fleet.conf`, copy the hairpin bundle to all 4 Sparks, and bring hardware hairpin up (see [docs/HAIRPIN.md](docs/HAIRPIN.md) for systemd persistence and `ring_test` verification):
