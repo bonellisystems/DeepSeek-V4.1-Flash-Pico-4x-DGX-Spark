@@ -507,6 +507,7 @@ fn enccheck(args: &[String]) {
                             Delta::Reasoning(s) => r.push_str(&s),
                             Delta::Content(s) => ct.push_str(&s),
                             Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                            Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) => {},
                         }
                     }
                     if r != m.reasoning_content || ct != m.content || calls != m.tool_calls {
