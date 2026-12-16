@@ -18,6 +18,7 @@ import urllib.parse
 
 BASE = urllib.parse.urlparse(sys.argv[1])
 KEY = open(sys.argv[2]).read().strip()
+MODEL = None
 FAILS = []
 
 
@@ -36,6 +37,8 @@ def request(method, path, body=None, key=KEY):
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
+    if path == "/v1/chat/completions" and isinstance(body, dict):
+        body = {"model": MODEL, **body}
     c.request(method, path, body=body if isinstance(body, (bytes, str)) or body is None else json.dumps(body), headers=headers)
     r = c.getresponse()
     data = r.read()
@@ -49,7 +52,7 @@ def request(method, path, body=None, key=KEY):
 def stream(body, read_events=None):
     """Streamed chat: (events, raw lines). Stops after read_events events if given (and drops the connection)."""
     c = conn()
-    c.request("POST", "/v1/chat/completions", body=json.dumps(dict(body, stream=True)),
+    c.request("POST", "/v1/chat/completions", body=json.dumps({"model": MODEL, **body, "stream": True}),
               headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
     r = c.getresponse()
     assert r.status == 200, (r.status, r.read())
@@ -100,8 +103,10 @@ SYSTEM = {"role": "system", "content": "You are a coding agent. " + "Be careful.
 
 
 def main():
+    global MODEL
     s, b = request("GET", "/v1/models")
     check(s == 200 and b["data"][0]["id"], "models lists the served model")
+    MODEL = b["data"][0]["id"]
     s, b = request("GET", "/v1/models", key="wrong")
     check(s == 401, "a wrong key is rejected")
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}, key=None)
@@ -180,6 +185,22 @@ def main():
     check(o2["content"] == "The tool returned: line one line two" and o2["finish"] == "stop", "answer after the tool result")
     cached = o2["usage"]["prompt_tokens_details"]["cached_tokens"]
     check(cached >= first_total - 1, f"tool-result turn reuses the whole previous turn (cached {cached} of {o2['usage']['prompt_tokens']}, previous turn {first_total})")
+
+    # The mock echoes short prompts. Its second parameter never closes, although the invoke does.
+    broken = ('<｜DSML｜ calls><｜DSML｜ invoke name="read">'
+              '<｜DSML｜ parameter name="path" string="true">a</｜DSML｜ parameter>'
+              '<｜DSML｜ parameter name="count" string="false">2</｜DSML｜ invoke></｜DSML｜ calls>')
+    malformed = {"messages": [{"role": "user", "content": broken}], "tools": TOOLS}
+    status, reply = request("POST", "/v1/chat/completions", malformed)
+    check(status == 502 and reply.get("error", {}).get("type") == "malformed_tool_call"
+          and "choices" not in reply, "incomplete argument returns a typed 502")
+    events = stream(malformed)
+    errors = [event["error"] for event in events if isinstance(event, dict) and "error" in event]
+    partial = collect(events)
+    check(len(errors) == 1 and errors[0].get("type") == "malformed_tool_call"
+          and events[-2:] == [{"error": errors[0]}, "[DONE]"]
+          and not partial["calls"] and partial["finish"] is None,
+          "incomplete argument ends SSE with one typed error and no callable")
 
     # stop strings, max_tokens, loop guard
     s, b = request("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello stopword here"}], "stop": ["stopword"]})

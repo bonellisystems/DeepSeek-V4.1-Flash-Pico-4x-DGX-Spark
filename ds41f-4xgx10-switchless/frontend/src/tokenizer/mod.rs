@@ -214,6 +214,8 @@ pub struct Tokenizer {
     added_norm: Trie,
     special: Vec<bool>,
     token_ids: HashMap<String, u32>,
+    added_ids: HashMap<String, u32>,
+    added: Vec<bool>,
 }
 
 /// Per-thread memo of piece → ids.
@@ -269,11 +271,15 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
+        let mut added = vec![false; max_id + 1];
+        let mut added_ids = HashMap::new();
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
+            added[t.id as usize] = true;
+            added_ids.insert(t.content.clone(), t.id);
             token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
@@ -296,7 +302,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids, added_ids, added })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -305,6 +311,16 @@ impl Tokenizer {
 
     pub fn token_id(&self, s: &str) -> Option<u32> {
         self.token_ids.get(s).copied()
+    }
+
+    /// Look up an added token, including those without the special flag.
+    pub fn added_id(&self, text: &str) -> Option<u32> {
+        self.added_ids.get(text).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ordinary_test_ids(&self, text: &str) -> Vec<u32> {
+        text.bytes().map(|byte| self.byte_ids[byte as usize]).collect()
     }
 
     pub fn is_special(&self, id: u32) -> bool {
@@ -535,6 +551,113 @@ impl Tokenizer {
     }
 }
 
+/// In-memory byte vocabulary and distinct added IDs for output boundary tests.
+#[cfg(test)]
+pub(crate) fn boundary_test_tokenizer() -> Tokenizer {
+    let mut vocab = serde_json::Map::new();
+    for (id, ch) in bytes_to_unicode().iter().enumerate() {
+        vocab.insert(ch.to_string(), serde_json::json!(id));
+    }
+    vocab.insert("ab".into(), serde_json::json!(256));
+    let atoms = ["</think>", "｜DSML｜", "<｜end▁of▁sentence｜>"];
+    let added: Vec<_> = atoms.iter().enumerate().map(|(i, s)| serde_json::json!({
+        "id": 257 + i as u32,
+        "content": s, "special": !matches!(*s,"</think>"|"｜DSML｜"), "normalized": matches!(*s,"</think>"|"｜DSML｜")
+    })).collect();
+    Tokenizer::from_json(&serde_json::json!({"added_tokens": added,
+        "model": {"type": "BPE", "vocab": vocab, "merges": ["a b"]}}).to_string()).unwrap()
+}
+
+/// A complete added-ID atom in decoded UTF-8 text. Ordinary bytes with the same spelling have no span.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AddedSpan {
+    start: usize,
+    end: usize,
+    id: u32,
+}
+
+/// Decoded output and its token origin. Spans are ordered, disjoint, complete added-ID atoms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TokenText {
+    pub(crate) text: String,
+    spans: Vec<AddedSpan>,
+}
+
+impl std::ops::Deref for TokenText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl TokenText {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), spans: Vec::new() }
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+    fn push_added(&mut self, text: &str, id: u32) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.spans.push(AddedSpan { start, end: self.text.len(), id });
+    }
+    pub fn append(&mut self, other: &Self) {
+        let offset = self.text.len();
+        self.text.push_str(&other.text);
+        self.spans.extend(other.spans.iter().map(|s| AddedSpan {
+            start: s.start + offset,
+            end: s.end + offset,
+            id: s.id,
+        }));
+    }
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+    }
+    pub fn has_atom(&self, start: usize, end: usize, id: u32) -> bool {
+        self.spans
+            .binary_search_by_key(&start, |s| s.start)
+            .ok()
+            .map_or(false, |i| self.spans[i].end == end && self.spans[i].id == id)
+    }
+    /// An undecided streaming cut must not split an atom. A confirmed stop uses take_prefix directly.
+    pub fn whole_atom_prefix(&self, end: usize) -> usize {
+        let i = self.spans.partition_point(|s| s.start < end);
+        if i > 0 && self.spans[i - 1].end > end {
+            self.spans[i - 1].start
+        } else {
+            end
+        }
+    }
+    /// Split text at a UTF-8 boundary. A clipped atom loses its marking on both fragments; callers
+    /// only clip for a confirmed terminal stop, otherwise first clamp with whole_atom_prefix.
+    pub fn take_prefix(&mut self, end: usize) -> Self {
+        let rest = self.text.split_off(end);
+        let text = std::mem::replace(&mut self.text, rest);
+        let complete = self.spans.partition_point(|s| s.end <= end);
+        let right = self.spans.partition_point(|s| s.start < end);
+        let mut spans = std::mem::take(&mut self.spans);
+        self.spans = spans.split_off(right);
+        spans.truncate(complete);
+        for span in &mut self.spans {
+            span.start -= end;
+            span.end -= end;
+        }
+        Self { text, spans }
+    }
+    pub fn consume(&mut self, end: usize) {
+        self.text.drain(..end);
+        let remove = self.spans.partition_point(|s| s.start < end);
+        self.spans.drain(..remove);
+        for span in &mut self.spans {
+            span.start -= end;
+            span.end -= end;
+        }
+    }
+}
+
 /// Incremental decoder: feed ids, get text as soon as the bytes form complete UTF-8 characters.
 #[derive(Default)]
 pub struct StreamDecoder {
@@ -542,6 +665,23 @@ pub struct StreamDecoder {
 }
 
 impl StreamDecoder {
+    /// Live token-backed output. Added membership matters: DSML and THINK_END are not flagged
+    /// `special` in the installed tokenizer. Emit replacement bytes and the atom in one chunk.
+    pub fn push_tokens(&mut self, tok: &Tokenizer, id: u32, out: &mut TokenText) {
+        if tok.added.get(id as usize).copied().unwrap_or(false) {
+            self.drain(&mut out.text, true);
+            let atom = std::str::from_utf8(tok.token_bytes(id)).expect("added tokens originate in JSON strings");
+            out.push_added(atom, id);
+        } else {
+            self.pending.extend_from_slice(tok.token_bytes(id));
+            self.drain(&mut out.text, false);
+        }
+    }
+
+    pub fn finish_tokens(&mut self, out: &mut TokenText) {
+        self.drain(&mut out.text, true);
+    }
+
     pub fn push(&mut self, tok: &Tokenizer, id: u32, out: &mut String) {
         self.pending.extend_from_slice(tok.token_bytes(id));
         self.drain(out, false);
@@ -582,5 +722,47 @@ impl StreamDecoder {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+    use crate::encoding::{DSML, THINK_END};
+
+    #[test]
+    fn decoder_marks_added_ids_but_leaves_the_same_ordinary_spelling_unmarked() {
+        let tok = boundary_test_tokenizer();
+        let mut decoder = StreamDecoder::default();
+        for marker in [DSML, THINK_END] {
+            let id = tok.added_id(marker).unwrap();
+            assert!(!tok.is_special(id));
+
+            let mut marked = TokenText::default();
+            decoder.push_tokens(&tok, id, &mut marked);
+            assert_eq!(&*marked, marker);
+            assert!(marked.has_atom(0, marker.len(), id));
+
+            let mut ordinary = TokenText::default();
+            for id in tok.ordinary_test_ids(marker) {
+                decoder.push_tokens(&tok, id, &mut ordinary);
+            }
+            assert_eq!(&*ordinary, marker);
+            assert!(ordinary.spans.is_empty());
+        }
+    }
+
+    #[test]
+    fn decoder_replaces_an_incomplete_utf8_prefix_before_an_added_id() {
+        let tok = boundary_test_tokenizer();
+        let id = tok.added_id(THINK_END).unwrap();
+        let first = tok.ordinary_test_ids("\u{00e9}")[0];
+        let mut decoder = StreamDecoder::default();
+        let mut text = TokenText::default();
+        decoder.push_tokens(&tok, first, &mut text);
+        assert!(text.is_empty());
+        decoder.push_tokens(&tok, id, &mut text);
+        assert_eq!(&*text, format!("\u{fffd}{THINK_END}"));
+        assert!(text.has_atom("\u{fffd}".len(), text.len(), id));
     }
 }
