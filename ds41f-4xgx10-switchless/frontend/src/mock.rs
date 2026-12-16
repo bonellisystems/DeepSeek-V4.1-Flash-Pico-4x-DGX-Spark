@@ -148,16 +148,29 @@ async fn generate(s: Submit, cancel: Arc<AtomicBool>, tx: &mpsc::UnboundedSender
     // vision: a request with images is taken when its image part is what rank 0 takes (the frame was
     // checked when it was decoded; here, that the spans sit on the prompt's image placeholders). The
     // rows themselves are not used: the mock's answer does not depend on them.
-    if let Err(e) = s.image_spans() {
-        done.error = format!("bad request: {e}");
-        let _ = tx.send(Frame::Done(done).encode());
-        return;
-    }
+    let spans = match s.image_spans() {
+        Ok(sp) => sp,
+        Err(e) => {
+            done.error = format!("bad request: {e}");
+            let _ = tx.send(Frame::Done(done).encode());
+            return;
+        }
+    };
     let cached = {
         let ss = sessions.lock().unwrap();
         let hist = ss.get(&s.session_id).or_else(|| if s.base_session_id != 0 { ss.get(&s.base_session_id) } else { None });
         hist.map_or(0, |h| lcp(h, &s.prompt)).min(s.prompt.len() - 1)
     };
+    if s.flags & crate::protocol::FLAG_IMAGES_TAIL != 0 {
+        if let Some(part) = &s.images {
+            let span0 = u32::from_le_bytes(part[4..8].try_into().unwrap()) as usize;
+            if span0 > 0 && (spans[span0 - 1].0 + spans[span0 - 1].1) as usize > cached {
+                done.error = format!("IMAGE_PREFIX_MISS:{cached}");
+                let _ = tx.send(Frame::Done(done).encode());
+                return;
+            }
+        }
+    }
     done.cached_tokens = cached as u32;
     let todo = s.prompt.len() - cached;
     if cfg.prefill_tok_per_s > 0.0 {

@@ -23,13 +23,18 @@ decode: untouched (no flag, no branch, same graphs)
   3.8k patches on GB10); the shim passes contiguous 4D views and gets the flash kernel (0.65 ms), same values to
   bf16 rounding. http(s) URLs are fetched with a size cap and only from public addresses (no SSRF into the LAN).
 - **dsfront**: with `--vision-addr HOST:PORT`, `image_url` and `image` parts are accepted (without it they are
-  refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). An image
-  request gets a session of its own that is not kept and never enters the text session table, so text prefix reuse
-  is unaffected (and image turns are not prefix-cached; v1).
-- **Protocol**: `SubmitFlags::kFlagImages = 8`; after `prompt[]`: `u32 n`, `ImageSpan {u32 start, u32 rows,
-  u64 hash}[n]`, then the rows. A text SUBMIT is byte-identical to before.
-- **Engine**: rank 0 checks that every span covers image ids only, broadcasts the spans and rows (`kCmdImages`,
-  ~25-45 ms for 200-450 rows), and marks span positions -1 in the Engram history. The prefill chunk embeds as
+  refused as before). The chat encoding already wrote one placeholder per image (encoding.py's rules). Vision
+  conversations use collision-free `(start, rows, hash)` prefix reuse (`SessionTable::plan_images` + `FLAG_KEEP`),
+  a 4,096-entry inline-image `(rows, hash)` metadata table (`~128 KiB` RAM) alongside a bounded `bf16` tensor LRU,
+  and `FLAG_IMAGES_TAIL` (`128`) so already-KV-cached historical images skip ViT re-encoding, `--max-image-rows-in-flight`
+  reservation, and Unix-socket `bf16` copies (`0` row bytes transmitted for spans `<= reused`). Cold image histories
+  above 64,000 uncached rows warm in bounded `<= 64,000`-row chunks, and if the engine evicted or rolled back part of
+  a session (`IMAGE_PREFIX_MISS:<q>`), `dsfront` transparently re-sends spans above `q`.
+- **Protocol**: `SubmitFlags::kFlagImages = 8` (and `kFlagImagesTail = 128`: `u32 n, u32 row_span0, ImageSpan[n]`,
+  followed only by `spans[row_span0..n)` `bf16` rows). A text SUBMIT is byte-identical to before.
+- **Engine**: rank 0 checks that every span covers image ids only, broadcasts only uncached spans (`start + rows > q`)
+  and their rows (`kCmdImages`, ~25-85 ms per new image regardless of historical image count), frees `Request::img`
+  immediately after prefill, and releases oversized pinned `img_rows` buffers (>8,192 rows) after cold prefills. The prefill chunk embeds as
   before, then overwrites the span rows; the MoE router reruns `router_topk` with `bias_vl` on span rows only
   (model.py `Gate`); Engram's value contribution is zeroed on span rows and their n-grams are dead
   (model.py `token_mask`), via the existing `live` rule in `hash_positions` (a negative id is dead). Span rows always
@@ -84,8 +89,9 @@ across ranks) and the slot layout are unchanged. Workers are untouched.
 
 ## Running it
 
-Each chat-completions request accepts up to **100 images across all messages**, including prior
-turns. Image URLs and base64 data URLs are supported. The JSON body limit is 64 MiB unless
+Each chat-completions request accepts up to **2,048 images across all messages**, including prior
+turns (`start.sh` defaults to `--max-image-rows 655360 --max-image-rows-in-flight 655360 --max-body-mb 256`
+for 1M-context multi-turn conversations). Image URLs and base64 data URLs are supported. The JSON body limit is 64 MiB unless
 `dsfront serve --max-body-mb N` raises it (a larger body is answered 413); image tokens
 and text must together fit the context window. Images are encoded sequentially. The encoder and
 engine frame limits include room for all 100 images' embedding rows. Large image batches take

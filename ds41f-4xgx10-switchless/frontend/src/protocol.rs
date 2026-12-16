@@ -6,8 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub const VERSION: u32 = 1;
 pub const DEFAULT_SOCKET: &str = "/tmp/dsgb10-engine.sock";
-/// Up to 100 image spans, plus room for a 1M-token prompt and framing.
-pub const MAX_FRAME: usize = crate::vision::MAX_IMAGES * crate::vision::MAX_IMAGE_ROWS * crate::vision::IMAGE_DIM * 2 + (8 << 20);
+/// Up to 100K uncached image rows in a single IPC frame, plus room for a 1M-token prompt and 2,048 span headers.
+pub const MAX_FRAME: usize = 100_000 * crate::vision::IMAGE_DIM * 2 + (16 << 20);
 
 /// A SUBMIT's fields before stop_ids[] (docs/protocol.md).
 const SUBMIT_FIXED: usize = 72;
@@ -32,6 +32,8 @@ pub const FLAG_PREDICTION: u32 = 16;
 /// Wave 11: force exact sampling (disable RELAX_P) for structured JSON response_format requests.
 pub const FLAG_EXACT: u32 = 32;
 pub const FLAG_LOOP: u32 = 64;
+/// vision tail-only rows: u32 n_images, u32 row_span0, n_images spans, then bf16 rows only for spans[row_span0..].
+pub const FLAG_IMAGES_TAIL: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -84,7 +86,16 @@ impl Submit {
     pub fn image_spans(&self) -> Result<Vec<(u32, u32, u64)>, String> {
         let Some(part) = &self.images else { return Ok(Vec::new()) };
         let n = u32::from_le_bytes(part.get(..4).ok_or("image part too short")?.try_into().unwrap()) as usize;
-        let table = part.get(4..4 + 16 * n).ok_or("image part too short")?;
+        let hdr = if self.flags & FLAG_IMAGES_TAIL != 0 {
+            let span0 = u32::from_le_bytes(part.get(4..8).ok_or("image part too short")?.try_into().unwrap()) as usize;
+            if span0 > n {
+                return Err("image row_span0 out of range".into());
+            }
+            8
+        } else {
+            4
+        };
+        let table = part.get(hdr..hdr + 16 * n).ok_or("image part too short")?;
         let mut spans = Vec::with_capacity(n);
         let mut end = 0usize;
         for t in table.chunks_exact(16) {
@@ -286,18 +297,21 @@ impl Frame {
                 let images = if flags & FLAG_IMAGES != 0 {
                     let part = &r.p[r.i..];
                     let n = r.u32()? as usize;
-                    if !(1..=crate::vision::MAX_IMAGES).contains(&n) {
+                    let span0 = if flags & FLAG_IMAGES_TAIL != 0 { r.u32()? as usize } else { 0 };
+                    if !(1..=crate::vision::MAX_IMAGES).contains(&n) || span0 > n {
                         return Err(format!("SUBMIT with {n} images"));
                     }
                     let mut rows = 0usize;
-                    for _ in 0..n {
+                    for idx in 0..n {
                         r.u32()?; // start
                         let span = r.u32()? as usize;
                         r.u64()?; // hash
                         if !(3..=crate::vision::MAX_IMAGE_ROWS).contains(&span) {
                             return Err(format!("SUBMIT with an image span of {span} rows"));
                         }
-                        rows += span;
+                        if idx >= span0 {
+                            rows += span;
+                        }
                     }
                     r.bytes(rows * crate::vision::IMAGE_DIM * 2).map_err(|_| "SUBMIT: the image rows do not match the spans".to_string())?;
                     Some(part[..part.len() - (r.p.len() - r.i)].to_vec())

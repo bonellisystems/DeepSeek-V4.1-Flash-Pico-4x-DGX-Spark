@@ -1,7 +1,9 @@
 //! Video content parts become timestamped image parts before the normal chat encoding.
-use crate::vision::{exchange, MAX_IMAGES};
+use crate::vision::exchange;
 use serde_json::{json, Value};
 use std::time::Duration;
+
+const MAX_VIDEO_IMAGES: usize = 100;
 
 fn is_video(p: &Value) -> bool {
     matches!(p.get("type").and_then(Value::as_str), Some("video_url" | "video" | "input_video"))
@@ -22,7 +24,7 @@ fn record(p: &Value) -> Result<Value, String> {
         return Err(invalid("video part needs a URL or base64 data"));
     }
     if let Some(n) = r.get("max_frames").or_else(|| p.get("max_frames")).cloned() {
-        if !n.as_u64().map_or(false, |n| (1..=MAX_IMAGES as u64).contains(&n)) {
+        if !n.as_u64().map_or(false, |n| (1..=MAX_VIDEO_IMAGES as u64).contains(&n)) {
             return Err(invalid("max_frames must be an integer between 1 and 100"));
         }
         r["max_frames"] = n;
@@ -106,7 +108,7 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
-    let budget = MAX_IMAGES.saturating_sub(images);
+    let budget = MAX_VIDEO_IMAGES.saturating_sub(images);
     if videos.len() > budget {
         return Err(invalid("at most 100 images and video frames combined per request"));
     }

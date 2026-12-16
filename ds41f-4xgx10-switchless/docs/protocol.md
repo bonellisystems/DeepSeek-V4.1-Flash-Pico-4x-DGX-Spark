@@ -55,7 +55,7 @@ struct SubmitHeader {            // 72 bytes
   float    top_p;                // 1 = off
   uint32_t top_k;                // 0 = off
   uint32_t max_new_tokens;       // >= 1; the front-end has already clamped it to the context
-  uint32_t flags;                // 1 SEED, 2 KEEP (keep the session after DONE), 4 LOGPROBS, 8 IMAGES, 16 PREDICTION
+  uint32_t flags;                // 1 SEED, 2 KEEP, 4 LOGPROBS, 8 IMAGES, 16 PREDICTION, 32 EXACT, 64 LOOP, 128 IMAGES_TAIL
   uint32_t n_top_logprobs;       // 0..20, with LOGPROBS
   uint32_t prefix_hint;          // prompt tokens the front-end expects to match the session
   uint32_t n_stop_ids;           // token ids that end generation (the front-end sends EOS here)
@@ -161,9 +161,14 @@ The ids only ever serve as drafts. Only requests with a prediction set the flag,
 `--prediction`; every other `SUBMIT` is the frame of before.
 
 A `SUBMIT` with images (`FLAG_IMAGES`) is taken under the checks rank 0 applies to its image part
-(1 to 100 spans of 3 to 1100 rows, exactly the spans' rows after them) and with its spans on the
-prompt's image placeholders; the rows themselves do not change the scripted answer. With a stand-in
-for the image encoder this tests image requests end to end without a GPU.
+(1 to 2048 spans of 3 to 1100 rows, followed by their rows). When `FLAG_IMAGES_TAIL` (`128`) is also
+set, the image part begins with `u32 n_images, u32 row_span0`, followed by all `n_images` span
+headers (`ImageSpan[n_images]`) and `bf16` rows strictly for `spans[row_span0..n_images)` (`0` row
+bytes for already-KV-cached prefix spans `0..row_span0`). If rank 0's matched session prefix `q` is
+shorter than `spans[row_span0 - 1].start + spans[row_span0 - 1].rows`, rank 0 answers `DONE` with
+`ERROR` `"IMAGE_PREFIX_MISS:<q>"` without touching any slot so `dsfront` transparently re-submits
+spans above `q`. `mock-engine` implements the same `FLAG_IMAGES_TAIL` and `IMAGE_PREFIX_MISS:<q>`
+rules so tail-cached multi-turn vision and session-eviction recovery can be tested without a GPU.
 
 [`engine/common/frontend_echo_engine.cpp`](../engine/common/frontend_echo_engine.cpp) is the same
 loop on the C++ side, written against `frontend_protocol.h` alone: it answers each `SUBMIT` with the
