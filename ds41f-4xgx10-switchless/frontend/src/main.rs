@@ -13,7 +13,7 @@ fn usage() -> ! {
       --engine-socket PATH      /tmp/dsgb10-engine.sock
       --api-key-file PATH       require this bearer key (the file's content, trimmed)
       --model-name NAME         deepseek-v4.1-flash-uncensored
-      --max-tokens N            default and cap for max_tokens: 32768
+      --max-tokens N            cap (and default) for max_tokens; 0 (the default) means the engine's context window, with no other cap
       --effort N                reasoning effort budget when a request names none: 75
       --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
                                 or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
@@ -127,7 +127,7 @@ fn serve(args: &[String]) {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
         loop_alias: args.iter().any(|a| a == "--loop-alias"),
         api_key,
-        max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
+        max_tokens_cap: parse_opt(args, "--max-tokens", 0u32),
         prediction: args.iter().any(|a| a == "--prediction"),
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),
