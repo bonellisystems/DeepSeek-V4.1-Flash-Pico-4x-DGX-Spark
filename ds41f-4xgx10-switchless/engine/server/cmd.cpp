@@ -404,15 +404,19 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   tot.spec_tok = c.spec_tok, tot.spec_ms = c.spec_ms;
   Cmd cc = c;
   int32_t last = c.tokens[0];
+  int32_t guard = c.guard;  // fq: the guards as of `last` (each sub-run reseeds them: the one before discarded a step)
   bool copy = kn.mintok <= 0 && cs.ready(kn.enter);
   int switches = 0, bsteps = 0, at0 = copy ? 0 : -1, src0 = cs.src, mlen0 = cs.mlen;
   int unprod = 0;  // copy drafts (DSGB10_COPY_SW): visits to copy steps in a row that ended with under kn.enter copied tokens
   for (bool first = true;; first = false) {
     const int base = tot.sampled;
     DecodeEnd e;
+    cc.guard = guard;
     if (!copy) {
+      if (!first) m.guard_seed(m.slot(), cc.pos0, cc.tokens[0], cc.guard);
       e = spec_loop(m, cc, wd, [&](int i, const model::SampleOut& o, int row) {
         last = o.row[row].token;
+        guard = guard_step(guard, last);
         if (on) on(base + i, o, row);
       }, &cs, kn.sw ? kn.enter << std::min(unprod, 3) : kn.enter, kn.mintok - base);
     } else {
@@ -425,12 +429,14 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       std::copy(cc.stop, cc.stop + kMaxStop, x.stop);
       x.sp = cc.sp;
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
+      x.guard = cc.guard;
       Cmd cb = cc;
       cb.n = 1, cb.flags = 0;
       int i = 0;
       SpecBatchStats st;
       e = spec_batch_loop(m, cb, std::vector<BatchEntry>{x}, wd, [&](int, const model::SampleOut& o, int row) {
         last = o.row[row].token;
+        guard = guard_step(guard, last);
         if (on) on(base + i, o, row);
         ++i;
       }, &st, &cs, kn.exit)[0];
@@ -477,6 +483,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
 DecodeEnd decode_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample& on0) {
   LoopScope _ls(m, c.flags);
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
+  m.guard_seed(m.slot(), c.pos0, c.tokens[0], c.guard);  // fq: before the run's first step
   // exact (DSGB10_BITS_LOG=FILE, measurement only, rank 0): every emitted token with the bits of its logit and of its
   // log-probability, and the step that computed it (mode, the step's rows, the row)
   static FILE* const blog = [] {
@@ -579,6 +586,7 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
     if (!may_run(k, 0)) live[k] = 0, end[k].why = e[k].max_new < 1 ? kEndLength : kEndContext;
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  for (int k = 0; k < n; ++k) m.guard_seed(e[k].slot, e[k].pos0, e[k].token, e[k].guard);  // fq
   struct Step {
     uint64_t id = 0;
     int R = 0;
@@ -822,6 +830,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     if (x.max_new < 1 || x.pos0 >= x.limit) live[k] = 0, d.why = x.max_new < 1 ? kEndLength : kEndContext;
   }
   m.state_pin(pin);  // the sessions' stored state, while snapshots make room
+  for (int k = 0; k < n; ++k) m.guard_seed(e[k].slot, e[k].pos0, e[k].token, e[k].guard);  // fq
   // entry k's window snapshots up to kv_end (positions below it hold its history's KV; the ring holds
   // s - 128 .. s - 1), in its slot
   auto snaps = [&](int k, int kv_end) {
@@ -999,6 +1008,26 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     const model::SampleOut& o = m.wait(s.id);
     wd.started = 0;
     g_t_wait.push_back(now_s());
+    {  // fq (DSGB10_BSTEP_LOG=FILE, measurement only): each entry's rows of the step: its inputs (the step before's
+       // choice), outputs and what was emitted
+      static FILE* const bl = [] {
+        const char* v = getenv("DSGB10_BSTEP_LOG");
+        return v && *v ? std::fopen(v, "a") : (FILE*)nullptr;
+      }();
+      if (bl) {
+        for (int k = 0; k < n; ++k) {
+          if (!s.on[k]) continue;
+          const int p0 = o.sess_pos0[k], sr = o.sess_step_rows[k], er = o.sess_rows[k], r0 = o.sess_row0[k];
+          std::fprintf(bl, "%d %d slot=%d h=%d R=%d p0=%d r0=%d sr=%d er=%d cp=%d inp=%d in=", i, k, e[k].slot, e[k].handle,
+                       o.step_rows, p0, r0, sr, er, (int)s.copy, nx[k].pos0);
+          for (int j = 0; j < std::min(nx[k].rows, (int)model::ops::kSessTok); ++j) std::fprintf(bl, "%s%d", j ? "," : "", nx[k].tok[j]);
+          std::fprintf(bl, " out=");
+          for (int j = 0; j < sr && r0 + j < model::kMaxRows; ++j) std::fprintf(bl, "%s%d", j ? "," : "", o.row[r0 + j].token);
+          std::fprintf(bl, "\n");
+        }
+        std::fflush(bl);
+      }
+    }
     for (int k = 0; k < n; ++k) {  // each entry's next rows, the device's choice
       if (!s.on[k]) continue;
       nx[k].rows = o.next_srows[k], nx[k].pos0 = o.next_spos0[k];

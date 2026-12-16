@@ -260,6 +260,13 @@ class Model {
   // Rank 0's control word: every step's sampling reads it when it runs and hands it to every rank
   // (SampleOut::ctl), e.g. to stop a decode loop that runs ahead of the host on all ranks at once.
   void set_ctl(uint64_t v, uint64_t hi = 0);
+  // fq: the exact-routing guards' state of slot `slot` as of tok0 at pos0, the first token a decode run feeds: bit 0 in
+  // a DSML tool-call block, bit 1 inside <think>, bit 2 an exact session (every row routed as the checkpoint does);
+  // a no-op without kGuardSeeded. The host's truth: a run that ends discards its queued step, whose sampling moved the
+  // device's (pos, token) chains on, so without this the next run of that session finds them ahead of it and the
+  // guards stay off until a DSML / <think> token comes again (DSGB10_GUARD_SEED=0: the old behaviour, A/B only).
+  static constexpr int32_t kGuardSeeded = 1 << 30;
+  void guard_seed(int slot, int pos0, int32_t tok0, int32_t guard);
   // Prefill: positions [a, a + M) (M <= Options::prefill_rows) through every layer, with the tokens of
   // set_tokens(). Window snapshots (state_snap) of session `handle` at the positions `snaps`, all in
   // (a, a + M], are taken on the way. With sp the last row is sampled: returns its step number (wait()

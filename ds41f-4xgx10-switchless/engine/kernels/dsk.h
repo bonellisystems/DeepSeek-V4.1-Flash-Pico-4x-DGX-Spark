@@ -315,6 +315,8 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 // The same with the router's selection fused in: both kernels run router_topk's selection on the
 // gate's logits [M][E] (fp32, E <= 512) themselves, so no top-k launch sits between gate and MoE;
 // idx_out/wts_out [M][6] (optional) receive it.
+// fq: set around a layer's moe_routed calls (host, while launching or capturing): that layer routes exactly
+extern bool g_fq_exact_moe;
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st,
                 int* idx_out = nullptr, float* wts_out = nullptr, const int* oea_sess = nullptr,

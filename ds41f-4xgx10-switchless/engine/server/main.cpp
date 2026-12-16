@@ -1010,17 +1010,26 @@ int main(int argc, char** argv) {
   if (a.mode == "batch") {
     struct Sess {
       int ctx = 0, slot = 0;
+      int off = 0;  // fq: "C@O": the session's context is golden positions [O, C), at positions 0.. (one conversation)
+      bool has_off = false;
       bool ced = false;
       int32_t first = 0;
       uint64_t hash = 1469598103934665603ull;  // as decode mode's chosen_hash over its decode
       std::vector<int32_t> out;
       std::vector<uint32_t> bits;  // exact: each sample's logit bits (DSGB10_TF_DUMP)
+      std::vector<int32_t> tid;    // fq (DSGB10_TF_NTOP=N, DSGB10_TF_TOPDUMP=FILE): each sample's top N ids and logprobs
+      std::vector<float> tlp;
     };
+    static const int tf_ntop = getenv("DSGB10_TF_NTOP") ? std::min(atoi(getenv("DSGB10_TF_NTOP")), (int)model::ops::kTopLogprobs) : 0;
     std::vector<Sess> ss;
     for (const char* q = a.batch.c_str(); *q;) {
       Sess s;
       s.ctx = std::atoi(q);
-      while (*q && *q != ',') s.ced |= *q++ == 'c';
+      while (*q && *q != ',') {
+        if (*q == '@') s.off = std::atoi(q + 1), s.has_off = true;
+        s.ced |= *q++ == 'c';
+      }
+      if (s.off < 0 || s.off >= s.ctx) die("batch: context start %d of context %d", s.off, s.ctx);
       if (*q) ++q;
       ss.push_back(s);
     }
@@ -1034,7 +1043,7 @@ int main(int argc, char** argv) {
     for (size_t k = 0; k < ss.size(); ++k) {  // each session's prompt in its slot
       Sess& s = ss[k];
       s.slot = a.slots - 1 - (int)k;
-      if (s.ctx < 128 || s.ctx + per >= L) die("batch: context %d and %d positions, %d golden tokens", s.ctx, per, L);
+      if (s.ctx - s.off < (s.has_off ? 16 : 128) || s.ctx + per >= L) die("batch: context %d and %d positions, %d golden tokens", s.ctx, per, L);
       Cmd c{};
       c.op = kCmdState;
       c.slot = s.slot;
@@ -1042,7 +1051,7 @@ int main(int argc, char** argv) {
       m.use_slot(s.slot);
       ced_now = s.ced;
       t_pref = 0, n_pref = 0;
-      s.first = big_prefill(0, s.ctx, toks.data());
+      s.first = big_prefill(0, s.ctx - s.off, toks.data() + s.off);
       std::printf("batch: session %zu in slot %d: context %d%s, prefill %.2f s, first token %d\n", k, s.slot, s.ctx,
                   s.ced ? " (CED)" : "", t_pref, s.first);
     }
@@ -1055,8 +1064,9 @@ int main(int argc, char** argv) {
       std::vector<std::vector<int32_t>> t(ss.size());
       for (size_t k = 0; k < ss.size(); ++k) {
         BatchEntry& x = e[k];
-        x.slot = ss[k].slot, x.pos0 = ss[k].ctx, x.max_new = per, x.limit = a.max_ctx;
+        x.slot = ss[k].slot, x.pos0 = ss[k].ctx - ss[k].off, x.max_new = per, x.limit = a.max_ctx;
         x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), x.sp.seed = a.seed;
+        if (tf_ntop > 0) x.sp.n_top = tf_ntop;
         t[k].assign(toks.begin() + ss[k].ctx, toks.begin() + ss[k].ctx + per);
       }
       Cmd c{};
@@ -1073,8 +1083,19 @@ int main(int argc, char** argv) {
         s.bits.push_back(bits);
         s.hash = (s.hash ^ (uint32_t)o.row[row].token) * 1099511628211ull;
         s.hash = (s.hash ^ bits) * 1099511628211ull;
+        for (int j = 0; j < tf_ntop; ++j) s.tid.push_back(j < o.n_top ? o.top_id[row][j] : -1), s.tlp.push_back(j < o.n_top ? o.top_lp[row][j] : -99.f);
       });
       bcast(ring, Cmd{});  // stop
+      if (const char* dp = getenv("DSGB10_TF_TOPDUMP"); dp && tf_ntop > 0) {  // fq: "k ctx i golden_next sampled id:lp .."
+        FILE* f = std::fopen(dp, "w");
+        for (size_t k = 0; f && k < ss.size(); ++k)
+          for (size_t i = 0; i < ss[k].out.size(); ++i) {
+            std::fprintf(f, "%zu %d %zu %d %d", k, ss[k].ctx, i, toks[ss[k].ctx + 1 + i], ss[k].out[i]);
+            for (int j = 0; j < tf_ntop; ++j) std::fprintf(f, " %d:%.4f", ss[k].tid[i * tf_ntop + j], ss[k].tlp[i * tf_ntop + j]);
+            std::fprintf(f, "\n");
+          }
+        if (f) std::fclose(f);
+      }
       if (const char* dp = getenv("DSGB10_TF_DUMP")) {  // wide64 test: every session's samples, one line each
         FILE* f = std::fopen(dp, "w");
         for (size_t k = 0; f && k < ss.size(); ++k) {
@@ -1104,7 +1125,7 @@ int main(int argc, char** argv) {
     std::vector<BatchEntry> e(ss.size());
     for (size_t k = 0; k < ss.size(); ++k) {
       BatchEntry& x = e[k];
-      x.slot = ss[k].slot, x.pos0 = ss[k].ctx, x.token = ss[k].first;
+      x.slot = ss[k].slot, x.pos0 = ss[k].ctx - ss[k].off, x.token = ss[k].first;
       x.max_new = a.steps, x.limit = a.max_ctx;
       x.sp.temperature = a.temp, x.sp.top_p = a.top_p, x.sp.top_k = model::gsample_top_k(a.top_k, a.temp, a.top_p, true), x.sp.seed = a.seed;
     }
