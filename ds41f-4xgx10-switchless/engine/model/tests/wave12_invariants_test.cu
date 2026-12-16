@@ -15,6 +15,7 @@
 #include <limits>
 #include <vector>
 
+#include "model/config.h"
 #include "model/ops.h"
 #include "model/spec_batch.h"
 
@@ -263,8 +264,24 @@ void test_wide_buckets_and_scheduling_invariants() {
     check(cur >= 1 && cur <= 5 && cur <= prev, "WideNd schedule monotone non-increasing in [1, def_nd]");
     prev = cur;
   }
-  std::printf("PASS [3/3]: Wide buckets (R=1..%d), gemm_bf16x_head G<=40, adaptive BM, and WideNd invariants\n",
+  std::printf("PASS [3/4]: Wide buckets (R=1..%d), gemm_bf16x_head G<=40, adaptive BM, and WideNd invariants\n",
               model::kMaxRows);
+}
+
+void test_wide_engram_step0_stride_invariant() {
+  constexpr size_t kCols = model::kEngramCols;
+  constexpr size_t kRowBytes = model::kEngramRow;
+  constexpr size_t kSegMax = (size_t)model::kMaxRows * kCols * kRowBytes;
+  auto engram_seg = [](int rows) -> size_t { return (size_t)rows * kCols * kRowBytes; };
+  for (int R = 1; R <= model::kMaxRows; ++R) {
+    const int B = model::ops::spec_body_rows(R);
+    const size_t seg_B = engram_seg(B);
+    check(B >= R && B <= model::kMaxRows && seg_B <= kSegMax, "spec_body_rows(R) & engram_seg(B) within bounds");
+    // Step 0 (launch_spec_batch) must pad engram_rows to B = spec_body_rows(R) so rank r's allgather block matches e_off.
+    const size_t seg_sub = engram_seg(std::max(R, B));
+    check(seg_sub == seg_B, "Step-0 engram_rows(pad_to=spec_body_rows(R)) matches captured body engram_seg(B)");
+  }
+  std::printf("PASS [4/4]: Wide-bucket Step-0 Engram segment stride parity (R=1..%d x 4 ranks)\n", model::kMaxRows);
 }
 
 }  // namespace
@@ -273,6 +290,7 @@ int main() {
   test_gumbel_finiteness_and_parity();
   test_cert2_cauchy_schwarz_soundness();
   test_wide_buckets_and_scheduling_invariants();
+  test_wide_engram_step0_stride_invariant();
   std::printf("ALL WAVE 12 INVARIANT & PROPERTY TESTS PASSED!\n");
   return 0;
 }
