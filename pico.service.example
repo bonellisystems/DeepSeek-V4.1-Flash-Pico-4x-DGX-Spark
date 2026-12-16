@@ -1,0 +1,34 @@
+# Optional: start Pico at boot on rank 0 only.
+#   1. Copy this file to /etc/systemd/system/pico.service
+#   2. Replace YOUR_USER and /path/to/pico (and the PIDFile path if SERVICE_DIR is not the default)
+#   3. sudo systemctl daemon-reload && sudo systemctl enable --now pico.service
+# LimitMEMLOCK=infinity is required: the default 8 MiB locked-memory limit makes rank 0's
+# RDMA registration fail (ibv_reg_mr ... Cannot allocate memory), rank 0 exits rc 134 and
+# keeps restarting. An SSH login shell usually has no such limit.
+# If the hairpin unit is used, add After=cx7-hairpin.service to the [Unit] section.
+
+[Unit]
+Description=Pico DeepSeek engine on the 4 node ring
+Wants=network-online.target
+After=network-online.target
+# After=cx7-hairpin.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=forking
+User=YOUR_USER
+Group=YOUR_USER
+WorkingDirectory=/path/to/pico
+ExecStartPre=/bin/bash -c 'set -a; . ./fleet.conf; set +a; for i in $$(seq 1 120); do ok=1; for h in "$$RANK1_SSH" "$$RANK2_SSH" "$$RANK3_SSH"; do ssh -o BatchMode=yes -o ConnectTimeout=5 $$h true >/dev/null 2>&1 || ok=0; done; [ $$ok = 1 ] && exit 0; sleep 10; done; exit 1'
+ExecStart=/path/to/pico/start.sh
+PIDFile=/home/YOUR_USER/dsgb10/service/run/supervisor.pid
+ExecStop=/path/to/pico/stop.sh
+TimeoutStartSec=1500
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+TimeoutStopSec=300
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
