@@ -155,6 +155,12 @@ impl Gate {
         self.st.lock().unwrap().closing = true;
     }
 
+    /// Requests in flight and waiting, for /metrics.
+    pub fn counts(&self) -> (u64, u64) {
+        let s = self.st.lock().unwrap();
+        (s.in_flight as u64, s.waiting as u64)
+    }
+
     pub fn status(&self, connected: bool) -> String {
         let s = self.st.lock().unwrap();
         format!(
